@@ -20,6 +20,7 @@ This release has an [MSRV][] of 1.89.
 
 ### Changed
 
+- Fully clipped-out fills use less memory when recording a scene. (by [@Vantrongs](https://github.com/Vantrongs))
 - Breaking change: `RenderContext::reset_and_resize` and `RenderContext::reset_and_shrink` have been removed in favor of `RenderContext::reset_with`. (by [@LaurenzV][])
 - Rendering with `TargetInit::SrcOver` skips strip rows that contain no draws, so updating a few glyphs no longer rewrites the whole atlas page. (by [@grebmeg][])
 

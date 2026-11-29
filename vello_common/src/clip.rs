@@ -444,6 +444,7 @@ fn intersect_impl<S: Simd>(
         path_2_idx = first_strip_at_or_after(path_2.strips, cur_y);
     }
 
+    let start_len = target.strips.len();
     let mut strip_state = None;
 
     // Iterate over each strip row and handle them.
@@ -549,7 +550,7 @@ fn intersect_impl<S: Simd>(
     }
 
     // Push the sentinel strip if the intersection is not empty.
-    if !target.strips.is_empty() {
+    if target.strips.len() > start_len {
         target.strips.push(Strip::sentinel(
             end_y * Tile::HEIGHT,
             target.alphas.len() as u32,

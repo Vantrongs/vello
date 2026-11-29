@@ -44,6 +44,11 @@ use smallvec::SmallVec;
 
 /// A drawable object that can report its bounding box.
 pub trait Drawable {
+    /// Whether recording this draw can be skipped after tracking its blend mode.
+    fn is_empty(&self) -> bool {
+        false
+    }
+
     /// Return the **tile-aligned** bounding box of the given object, if it
     /// has one.
     fn bbox(&self, strips: &[Strip]) -> Option<RectU16>;
@@ -443,6 +448,10 @@ impl<D: Drawable> CommandRecorder<D> {
                 .is_some_and(|blend_mode| *blend_mode != BlendMode::default())
         {
             self.root_is_blend_target = true;
+        }
+
+        if draw.is_empty() {
+            return;
         }
 
         self.record_bbox(|| draw.bbox(strips));

@@ -79,3 +79,80 @@ pub(crate) trait Dispatcher: Debug + Send {
     );
     fn is_multi_threaded(&self) -> bool;
 }
+
+#[cfg(test)]
+fn render_clipped_fill(dispatcher: &mut impl Dispatcher) {
+    use crate::kurbo::Shape;
+    use crate::peniko::Mix;
+    use crate::{Pixmap, Resources, TargetInit};
+    use vello_common::color::palette::css::{BLUE, RED};
+    use vello_common::paint::PremulColor;
+
+    dispatcher.fill_path(
+        &Rect::new(12.0, 12.0, 15.0, 15.0).to_path(0.1),
+        Fill::NonZero,
+        Affine::IDENTITY,
+        Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+        Mix::Multiply.into(),
+        None,
+        None,
+    );
+    dispatcher.flush();
+    let mut pixels = Pixmap::new(8, 8);
+    dispatcher.rasterize(
+        pixels.as_mut(),
+        8,
+        8,
+        RasterizerSettings {
+            target_init: TargetInit::Clear(RED),
+            ..Default::default()
+        },
+        &[],
+        &Resources::default().image_registry,
+    );
+    assert_eq!(pixels.data_as_u8_slice(), [255, 0, 0, 255].repeat(64));
+}
+
+#[cfg(test)]
+fn render_complex_clip(dispatcher: &mut impl Dispatcher, include_gap: bool) -> crate::Pixmap {
+    use crate::kurbo::Shape;
+    use crate::peniko::Mix;
+    use crate::{Pixmap, Resources};
+    use vello_common::color::palette::css::BLUE;
+    use vello_common::paint::PremulColor;
+
+    let visible = Rect::new(1., 1., 3., 3.).to_path(0.1);
+    let mut clip = visible.clone();
+    clip.extend(Rect::new(29., 1., 31., 3.).path_elements(0.1));
+    dispatcher.push_clip_path(&clip, Fill::NonZero, Affine::IDENTITY, None);
+    let mut fill = |path: &BezPath, blend| {
+        dispatcher.fill_path(
+            path,
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+            blend,
+            None,
+            None,
+        );
+    };
+    fill(&visible, BlendMode::default());
+    if include_gap {
+        fill(
+            &Rect::new(10., 1., 13., 3.).to_path(0.1),
+            Mix::Multiply.into(),
+        );
+    }
+    dispatcher.pop_clip();
+    dispatcher.flush();
+    let mut pixels = Pixmap::new(32, 8);
+    dispatcher.rasterize(
+        pixels.as_mut(),
+        32,
+        8,
+        RasterizerSettings::default(),
+        &[],
+        &Resources::default().image_registry,
+    );
+    pixels
+}

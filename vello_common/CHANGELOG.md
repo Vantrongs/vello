@@ -14,6 +14,7 @@ This release has an [MSRV][] of 1.89.
 
 ### Added
 
+- `Drawable::is_empty` lets recorders omit draws with no coverage. (by [@Vantrongs](https://github.com/Vantrongs))
 - `ResetOptions`, the options for `vello_cpu::RenderContext::reset_with` and `vello_gpu::Scene::reset_with`. (by [@LaurenzV][])
 - `PreparedFilter::chain`, which replaces `PreparedFilter::new`. (by [@LaurenzV][])
 - `AtlasPacking` and `Atlas::with_packing` to choose between guillotine and shelf ([etagere](https://github.com/nical/etagere)) rectangle packing. (by [@grebmeg][])
@@ -32,6 +33,7 @@ This release has an [MSRV][] of 1.89.
 
 ### Fixed
 
+- `clip::intersect` no longer appends a trailing sentinel strip to an already-populated destination buffer when the current intersection produces no overlapping segments. (by [@Vantrongs](https://github.com/Vantrongs))
 - A `FilterGraph` with several primitives sums their expansions instead of taking their union, so a chain of primitives no longer underestimates how far its output and source extend. ([#2087][] by [@LaurenzV][])
 - A path with a cubic that is almost straight in places is no longer dropped (flattening could put a `NaN` point in the straight segment). (by [@taj-p][])
 

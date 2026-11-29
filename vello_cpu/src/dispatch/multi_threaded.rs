@@ -948,6 +948,25 @@ mod tests {
     use crate::peniko::{BlendMode, Fill};
     use vello_common::paint::{Paint, PremulColor};
 
+    #[test]
+    fn complex_clip_omits_gap_after_visible_draw() {
+        let make = || MultiThreadedDispatcher::new(32, 8, 2, Level::new());
+        let reference = super::super::render_complex_clip(&mut make(), false);
+        let mut dispatcher = make();
+        let actual = super::super::render_complex_clip(&mut dispatcher, true);
+        assert_eq!(dispatcher.recorder.draws.len(), 1);
+        assert!(dispatcher.recorder.root_is_blend_target);
+        assert_eq!(actual.data_as_u8_slice(), reference.data_as_u8_slice());
+    }
+
+    #[test]
+    fn clipped_fill_only_records_root_blend() {
+        let mut dispatcher = MultiThreadedDispatcher::new(8, 8, 2, Level::new());
+        super::super::render_clipped_fill(&mut dispatcher);
+        assert!(dispatcher.recorder.draws.is_empty());
+        assert!(dispatcher.recorder.root_is_blend_target);
+    }
+
     /// Ensure we don't cause a memory leak.
     #[test]
     fn allocations() {
