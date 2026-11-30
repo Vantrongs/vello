@@ -114,6 +114,18 @@ pub(crate) struct MultiThreadedDispatcher {
     layer_depth: usize,
 }
 
+// A caller in another Rayon pool can hold locks needed by its queued jobs.
+// Waiting on an OS barrier keeps that caller from executing those jobs here.
+fn on_each_worker(pool: &ThreadPool, work: impl Fn(usize) + Send + Sync + 'static) {
+    let barrier = Arc::new(Barrier::new(pool.current_num_threads() + 1));
+    let finished = barrier.clone();
+    pool.spawn_broadcast(move |ctx| {
+        work(ctx.index());
+        finished.wait();
+    });
+    barrier.wait();
+}
+
 impl MultiThreadedDispatcher {
     pub(crate) fn new(width: u16, height: u16, num_threads: u16, level: Level) -> Self {
         let thread_pool = ThreadPoolBuilder::new()
@@ -133,9 +145,9 @@ impl MultiThreadedDispatcher {
         let alpha_storage = MaybePresent::new(vec![vec![]; usize::from(num_threads)]);
         let workers = Arc::new(ThreadLocal::new());
 
-        thread_pool.broadcast(|ctx| {
-            let worker = Worker::new(width, height, ctx.index() as u8, level);
-            workers.get_or(|| RefCell::new(worker));
+        let local = workers.clone();
+        on_each_worker(&thread_pool, move |index| {
+            local.get_or(|| RefCell::new(Worker::new(width, height, index as u8, level)));
         });
 
         let task_idx = 0;
@@ -680,18 +692,9 @@ impl Dispatcher for MultiThreadedDispatcher {
         });
 
         let workers = self.workers.clone();
-        // + 1 since we also wait on the main thread.
-        let barrier = Arc::new(Barrier::new(usize::from(self.num_threads) + 1));
-        let t_barrier = barrier.clone();
-
-        self.thread_pool.spawn_broadcast(move |_| {
-            let worker = workers.get().unwrap();
-            let mut borrowed = worker.borrow_mut();
-            borrowed.reset(width, height);
-            t_barrier.wait();
+        on_each_worker(&self.thread_pool, move |_| {
+            workers.get().unwrap().borrow_mut().reset(width, height);
         });
-
-        barrier.wait();
     }
 
     fn flush(&mut self) {

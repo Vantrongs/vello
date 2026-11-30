@@ -1283,6 +1283,38 @@ mod tests {
 
     #[cfg(feature = "multithreading")]
     #[test]
+    fn resetting_inside_a_locked_rayon_job_completes() {
+        let outer = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (done, completed) = std::sync::mpsc::channel();
+        outer.spawn(move || {
+            let lock = std::sync::Mutex::new(());
+            rayon::join(
+                || {
+                    let _held = lock.lock().unwrap();
+                    let settings = super::RenderSettings {
+                        num_threads: 1,
+                        ..Default::default()
+                    };
+                    let mut ctx = RenderContext::new_with(16, 16, settings);
+                    ctx.reset_with(ResetOptions {
+                        size: None,
+                        shrink: true,
+                    });
+                },
+                || drop(lock.lock().unwrap()),
+            );
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("outer Rayon job deadlocked");
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
     fn shrinking_keeps_every_worker_thread() {
         use super::{Box, MultiThreadedDispatcher, RenderSettings};
         use std::sync::Arc;
