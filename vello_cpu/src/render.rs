@@ -838,25 +838,27 @@ impl RenderContext {
 
     /// Reset the render context.
     pub fn reset(&mut self) {
-        self.dispatcher.reset(self.width, self.height);
-        self.encoded_paints.clear();
-        self.mask = None;
-        self.root_transforms.reset();
-        self.state.reset();
-        self.aliasing_threshold = None;
-        self.filter = None;
+        self.reset_with(ResetOptions::default());
     }
 
     /// Reset the render context according to `options`.
     pub fn reset_with(&mut self, options: ResetOptions) {
         let (width, height) = options.size.unwrap_or((self.width, self.height));
+        self.width = width;
+        self.height = height;
+        self.dispatcher.reset(width, height, options.shrink);
         if options.shrink {
-            *self = Self::new_with(width, height, self.render_settings);
+            self.encoded_paints = Vec::new();
+            self.temp_path = BezPath::new();
+            self.root_transforms = RootTransforms::default();
         } else {
-            self.width = width;
-            self.height = height;
-            self.reset();
+            self.encoded_paints.clear();
+            self.root_transforms.reset();
         }
+        self.state.reset();
+        self.mask = None;
+        self.aliasing_threshold = None;
+        self.filter = None;
     }
 
     /// Pixel bounds used to cull paths in the active viewport. An active clip
@@ -1277,6 +1279,47 @@ mod tests {
         assert_eq!(ctx.clip_bounds(), single);
         ctx.reset();
         assert_eq!(ctx.clip_bounds(), canvas);
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn shrinking_keeps_every_worker_thread() {
+        use super::{Box, MultiThreadedDispatcher, RenderSettings};
+        use std::sync::Arc;
+        let settings = RenderSettings {
+            num_threads: 0,
+            ..Default::default()
+        };
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let before = pool.broadcast(|_| std::thread::current().id());
+        let weak = Arc::downgrade(&pool);
+        let mut ctx = RenderContext {
+            render_settings: RenderSettings {
+                num_threads: 2,
+                ..settings
+            },
+            dispatcher: Box::new(MultiThreadedDispatcher::with_pool(
+                16,
+                16,
+                settings.level,
+                pool,
+            )),
+            ..RenderContext::new_with(16, 16, settings)
+        };
+        for _ in 0..4 {
+            ctx.fill_rect(&Rect::new(0.25, 0.25, 15.75, 15.75));
+            ctx.reset_with(ResetOptions {
+                size: Some((16, 16)),
+                shrink: true,
+            });
+            let pool = weak.upgrade().expect("renderer dropped its thread pool");
+            assert_eq!(pool.broadcast(|_| std::thread::current().id()), before);
+        }
     }
 
     #[test]

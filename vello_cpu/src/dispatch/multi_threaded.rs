@@ -21,7 +21,7 @@ use core::fmt::{Debug, Formatter};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 use thread_local::ThreadLocal;
 use vello_common::clip::{ClipContext, ClipShape};
@@ -59,7 +59,7 @@ pub(crate) struct MultiThreadedDispatcher {
     recorder: CommandRecorder<RecordedFill>,
     strip_storage: StripStorage,
     /// The thread pool that is used for dispatching tasks.
-    thread_pool: ThreadPool,
+    thread_pool: Arc<ThreadPool>,
     allocation_group: AllocationGroup,
     /// The cost of the current batch.
     batch_cost: f32,
@@ -120,21 +120,23 @@ impl MultiThreadedDispatcher {
             .num_threads(num_threads as usize)
             .build()
             .unwrap();
+        Self::with_pool(width, height, level, Arc::new(thread_pool))
+    }
+
+    pub(crate) fn with_pool(
+        width: u16,
+        height: u16,
+        level: Level,
+        thread_pool: Arc<ThreadPool>,
+    ) -> Self {
+        let num_threads = thread_pool.current_num_threads() as u16;
         let alpha_storage = MaybePresent::new(vec![vec![]; usize::from(num_threads)]);
         let workers = Arc::new(ThreadLocal::new());
 
-        {
-            let thread_ids = Arc::new(AtomicU8::new(0));
-            let workers = workers.clone();
-
-            // Create all workers once in `new`, so that later on we can just call`.get().unwrap()`.
-            thread_pool.spawn_broadcast(move |_| {
-                let thread_id = thread_ids.fetch_add(1, Ordering::SeqCst);
-                let worker = Worker::new(width, height, thread_id, level);
-
-                let _ = workers.get_or(|| RefCell::new(worker));
-            });
-        }
+        thread_pool.broadcast(|ctx| {
+            let worker = Worker::new(width, height, ctx.index() as u8, level);
+            workers.get_or(|| RefCell::new(worker));
+        });
 
         let task_idx = 0;
         let batch_cost = 0.0;
@@ -653,8 +655,12 @@ impl Dispatcher for MultiThreadedDispatcher {
             .expect("layer stack underflow");
     }
 
-    fn reset(&mut self, width: u16, height: u16) {
+    fn reset(&mut self, width: u16, height: u16, shrink: bool) {
         self.flush();
+        if shrink {
+            *self = Self::with_pool(width, height, self.level, self.thread_pool.clone());
+            return;
+        }
 
         // Bucketer will be reset lazily during rasterization with the active viewport.
         self.clip_context.reset();
@@ -1037,6 +1043,45 @@ mod tests {
     use crate::kurbo::{Affine, Rect, Shape};
     use crate::peniko::{BlendMode, Fill};
     use vello_common::paint::{Paint, PremulColor};
+
+    #[test]
+    fn shrink_releases_worker_storage_and_recycled_batches() {
+        let mut dispatcher = MultiThreadedDispatcher::new(2048, 2048, 1, Level::new());
+        let path = Rect::new(0.25, 0.25, 2000.75, 2000.75).to_path(0.1);
+        for _ in 0..64 {
+            dispatcher.fill_path(
+                &path,
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+                BlendMode::default(),
+                None,
+                None,
+            );
+        }
+        dispatcher.flush();
+        assert!(
+            dispatcher
+                .allocations
+                .strips
+                .entries
+                .iter()
+                .any(|batch| batch.capacity() > 1024)
+        );
+        dispatcher
+            .alpha_storage
+            .with_inner(|alpha| assert!(alpha[0].capacity() > 1024));
+        let workers = std::sync::Arc::downgrade(&dispatcher.workers);
+        dispatcher.reset(1, 1, true);
+        assert!(
+            workers.upgrade().is_none(),
+            "previous worker-local scratch is still owned"
+        );
+        assert!(dispatcher.allocations.strips.entries.is_empty());
+        dispatcher
+            .alpha_storage
+            .with_inner(|alpha| assert_eq!(alpha[0].capacity(), 0));
+    }
 
     /// Ensure we don't cause a memory leak.
     #[test]

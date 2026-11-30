@@ -456,7 +456,11 @@ impl Dispatcher for SingleThreadedDispatcher {
         }
     }
 
-    fn reset(&mut self, width: u16, height: u16) {
+    fn reset(&mut self, width: u16, height: u16, shrink: bool) {
+        if shrink {
+            *self = Self::new(width, height, self.level);
+            return;
+        }
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder
             .reset_with_scene_size(vello_common::geometry::SizeU16::from_wh(width, height));
@@ -622,7 +626,7 @@ mod tests {
         assert!(!dispatcher.strip_storage.strips.is_empty());
         assert!(!dispatcher.recorder.nodes.is_empty());
 
-        dispatcher.reset(100, 100);
+        dispatcher.reset(100, 100, false);
 
         // Verify all buffers are cleared.
         assert!(dispatcher.strip_storage.strips.is_empty());

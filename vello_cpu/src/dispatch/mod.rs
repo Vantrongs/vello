@@ -79,7 +79,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         filter_data: Option<FilterData>,
     );
     fn pop_layer(&mut self);
-    fn reset(&mut self, width: u16, height: u16);
+    fn reset(&mut self, width: u16, height: u16, shrink: bool);
     fn flush(&mut self);
     fn rasterize(
         &self,
