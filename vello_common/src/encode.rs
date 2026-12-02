@@ -477,12 +477,9 @@ impl EncodeExt for Image {
         let c = transform.as_coeffs();
 
         // Optimize image quality for integer-only translations.
-        if (c[0] as f32 - 1.0).is_nearly_zero()
-            && (c[1] as f32).is_nearly_zero()
-            && (c[2] as f32).is_nearly_zero()
-            && (c[3] as f32 - 1.0).is_nearly_zero()
-            && ((c[4] - c[4].floor()) as f32).is_nearly_zero()
-            && ((c[5] - c[5].floor()) as f32).is_nearly_zero()
+        if c[..4] == [1., 0., 0., 1.]
+            && c[4] == c[4].floor()
+            && c[5] == c[5].floor()
             && sampler.quality == ImageQuality::Medium
         {
             sampler.quality = ImageQuality::Low;
@@ -1604,6 +1601,28 @@ mod tests {
             gradient.encode_into(&mut buf, Affine::IDENTITY, None),
             Some(GREEN.into())
         );
+    }
+
+    #[test]
+    fn only_integer_translations_can_skip_linear_image_sampling() {
+        use peniko::ImageQuality;
+        let mut image = opaque_image();
+        image.sampler.quality = ImageQuality::Medium;
+        for (transform, quality) in [
+            (
+                Affine::scale_non_uniform(4095.25 / 4096., 1.),
+                ImageQuality::Medium,
+            ),
+            (Affine::translate((-2., 3.0001)), ImageQuality::Medium),
+            (Affine::translate((-2., 3.)), ImageQuality::Low),
+        ] {
+            let mut paints = vec![];
+            image.encode_into(&mut paints, transform, None);
+            let EncodedPaint::Image(encoded) = &paints[0] else {
+                panic!("expected an image paint")
+            };
+            assert_eq!(encoded.sampler.quality, quality);
+        }
     }
 
     #[test]
