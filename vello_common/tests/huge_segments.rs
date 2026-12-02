@@ -7,20 +7,21 @@
 //! one, and a tiny scale that makes dashes far finer than a pixel.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
 use vello_common::fearless_simd::Level;
 use vello_common::flatten::{FlattenCtx, Line, fill, stroke};
 use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, BezPath, Join, Stroke, StrokeCtx};
 
-/// Counts the bytes in use and their peak, and refuses requests over `CAP`, so code
-/// that sizes a buffer by the coordinates aborts instead of exhausting the machine.
+/// Measures peak live bytes on each test thread and refuses requests over `CAP`
+/// so a coordinate-sized buffer cannot exhaust the machine.
 struct Capped;
 
 const CAP: usize = 1 << 30;
-static IN_USE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static IN_USE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: forwards to `System`, only counting.
 unsafe impl GlobalAlloc for Capped {
@@ -31,8 +32,9 @@ unsafe impl GlobalAlloc for Capped {
         // SAFETY: the caller's contract is `System`'s.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            let now = IN_USE.fetch_add(layout.size(), Relaxed) + layout.size();
-            PEAK.fetch_max(now, Relaxed);
+            let now = IN_USE.get() + layout.size();
+            IN_USE.set(now);
+            PEAK.set(PEAK.get().max(now));
         }
         p
     }
@@ -40,7 +42,8 @@ unsafe impl GlobalAlloc for Capped {
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         // SAFETY: `p` came from `alloc` above.
         unsafe { System.dealloc(p, layout) };
-        IN_USE.fetch_sub(layout.size(), Relaxed);
+        // The test harness can free a buffer allocated on another thread.
+        IN_USE.set(IN_USE.get().saturating_sub(layout.size()));
     }
 }
 
@@ -65,8 +68,8 @@ fn run(name: &str, path: &BezPath, draw: &Draw, affine: Affine) -> Vec<Line> {
     let level = Level::try_detect().unwrap_or(Level::baseline());
     let mut lines = Vec::new();
     let (mut flatten_ctx, mut stroke_ctx) = (FlattenCtx::default(), StrokeCtx::default());
-    let base = IN_USE.load(Relaxed);
-    PEAK.store(base, Relaxed);
+    let base = IN_USE.get();
+    PEAK.set(base);
     match draw {
         Draw::Fill => fill(
             level,
@@ -87,7 +90,7 @@ fn run(name: &str, path: &BezPath, draw: &Draw, affine: Affine) -> Vec<Line> {
             VIEW,
         ),
     }
-    let peak = PEAK.load(Relaxed).saturating_sub(base);
+    let peak = PEAK.get().saturating_sub(base);
     assert!(peak < 64 << 20, "{name}: peak {peak} bytes");
     lines
 }
@@ -100,9 +103,6 @@ fn reaches_view(lines: &[Line]) -> bool {
         x1 >= 0.0 && x0 <= 100.0 && y1 >= 0.0 && y0 <= 100.0
     })
 }
-
-/// Tests measure one at a time: the counters are global.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A collinear cubic with control points at ±1e24, through the view.
 fn collinear() -> BezPath {
@@ -154,7 +154,6 @@ fn check(name: &str, path: BezPath, draw: Draw) {
 }
 
 fn check_under(name: &str, path: BezPath, draw: Draw, affine: Affine) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lines = run(name, &path, &draw, affine);
     assert!(reaches_view(&lines), "{name}: nothing in view");
 }
@@ -282,7 +281,6 @@ fn winding(lines: &[Line], p: (f32, f32)) -> i32 {
 /// Under `squash`, the `collinear` cubic is the line y = 10 through the view: a stroke
 /// `half` wide each side covers it and nothing 2 px away.
 fn squashed_band(name: &str, style: Stroke, half: f32) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lines = run(name, &collinear(), &Draw::Stroke(style), squash());
     for x in 0..100 {
         let x = x as f32 + 0.5;
@@ -483,7 +481,6 @@ fn many_entries(s: Stroke, entry: f64) -> Stroke {
 /// and covers the same (where their subpaths break differs: the phase at a piece's
 /// end rounds differently).
 fn many_entries_as_two(name: &str, s: Stroke, half: f32) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let path = long_device_line();
     let two = s.clone().with_dashes(0.0, [1e-5, 1e-5]);
     let a = run(
@@ -537,7 +534,6 @@ type Scaled = (&'static str, fn(f64) -> BezPath);
 /// in about as much memory.
 #[test]
 fn fill_work_does_not_grow_with_magnitude() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let shapes: [Scaled; 4] = [
         ("bent", |m| {
             let mut p = BezPath::new();
@@ -589,7 +585,6 @@ fn fill_work_does_not_grow_with_magnitude() {
 fn hidden_prefix_preparation_has_a_fixed_allocation_bound() {
     use vello_common::path_budget::PathBudget;
     use vello_common::strip_generator::{PathStyle, StripGenerator, StripStorage};
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let style = Stroke::new(2.)
         .with_caps(vello_common::kurbo::Cap::Butt)
         .with_dashes(0., [7., 3.]);
@@ -598,8 +593,8 @@ fn hidden_prefix_preparation_has_a_fixed_allocation_bound() {
         path.move_to((-2.0_f64.powi(exp), 20.));
         path.line_to((100., 20.));
         let mut generator = StripGenerator::new(100, 100, Level::baseline());
-        let base = IN_USE.load(Relaxed);
-        PEAK.store(base, Relaxed);
+        let base = IN_USE.get();
+        PEAK.set(base);
         let prepared = generator
             .prepare_path(
                 path.iter(),
@@ -609,7 +604,8 @@ fn hidden_prefix_preparation_has_a_fixed_allocation_bound() {
                 &PathBudget::new(16384),
             )
             .unwrap();
-        assert!(PEAK.load(Relaxed).saturating_sub(base) < 65536, "2^{exp}");
+        let peak = PEAK.get().saturating_sub(base);
+        assert!(peak < 65536, "2^{exp}: peak {peak} bytes");
         assert!(!prepared.edges().is_empty());
         assert!(prepared.edges().len() < 128, "2^{exp}");
         let phase = [6, 2, 4, 8][(exp % 4) as usize];
@@ -634,7 +630,6 @@ fn hidden_prefix_preparation_has_a_fixed_allocation_bound() {
 fn rejected_preparation_can_retry_without_partial_edges() {
     use vello_common::path_budget::{CapacityExceeded, PathBudget};
     use vello_common::strip_generator::{PathStyle, StripGenerator};
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let path = bent();
     let style = PathStyle::Fill(peniko::Fill::NonZero);
     let mut generator = StripGenerator::new(100, 100, Level::baseline());
@@ -756,7 +751,6 @@ fn coverage<const W: usize, const H: usize>(
 fn finite_curves_preserve_visible_coverage_and_allow_retry() {
     use vello_common::path_budget::{CapacityExceeded, PathBudget};
     use vello_common::strip_generator::{PathStyle, StripGenerator, StripStorage};
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut right = BezPath::new();
     right.move_to((10., 10.));
     right.curve_to((5e307, 10.), (10., 30.), (20., 30.));
@@ -808,7 +802,6 @@ fn wide_dashed_stroke_budget_boundary() {
         path_budget::PathBudget,
         strip_generator::{GenerationMode, StripGenerator, StripStorage},
     };
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut path = BezPath::new();
     path.move_to((5., 4.));
     path.curve_to((90., 4.), (3., 88.), (95., 90.));
@@ -863,7 +856,6 @@ fn wide_dashed_stroke_budget_boundary() {
 #[test]
 fn generated_curves_fit_the_element_line_bound() {
     use vello_common::kurbo::{PathEl, Point, Rect};
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = move || {
         seed ^= seed << 13;
