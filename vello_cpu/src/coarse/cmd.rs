@@ -8,7 +8,6 @@ use crate::peniko::BlendMode;
 use crate::span::TileAlignedSpan;
 use core::num::NonZeroU32;
 use vello_common::mask::Mask;
-use vello_common::paint::Paint;
 
 // TODO: If we wanted to, we could likely reduce the memory footprint from 16 bytes to 8 bytes
 // by using 4 bits from a span (since tile size is 4, for `x` and `width` we can always store
@@ -32,15 +31,15 @@ pub(crate) enum RenderCmd {
 pub(crate) struct PaintFill {
     pub(crate) span: TileAlignedSpan,
     alpha_column: Option<AlphaColumn>,
-    pub(crate) attrs_idx: u32,
+    pub(crate) draw_id: u32,
 }
 
 impl PaintFill {
-    pub(crate) fn new(span: TileAlignedSpan, alpha_column: Option<u32>, attrs_idx: u32) -> Self {
+    pub(crate) fn new(span: TileAlignedSpan, alpha_column: Option<u32>, draw_id: u32) -> Self {
         Self {
             span,
             alpha_column: alpha_column.map(AlphaColumn::new),
-            attrs_idx,
+            draw_id,
         }
     }
 
@@ -53,14 +52,14 @@ impl PaintFill {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DepthFill {
     bucket_range: BucketRange,
-    pub(crate) attrs_idx: u32,
+    pub(crate) draw_id: u32,
 }
 
 impl DepthFill {
-    pub(crate) fn new(bucket_range: BucketRange, attrs_idx: u32) -> Self {
+    pub(crate) fn new(bucket_range: BucketRange, draw_id: u32) -> Self {
         Self {
             bucket_range,
-            attrs_idx,
+            draw_id,
         }
     }
 
@@ -79,15 +78,15 @@ impl DepthFill {
 pub(crate) struct LayerFill {
     pub(crate) span: TileAlignedSpan,
     alpha_column: Option<AlphaColumn>,
-    pub(crate) attrs_idx: u32,
+    pub(crate) draw_id: u32,
 }
 
 impl LayerFill {
-    pub(crate) fn new(span: TileAlignedSpan, alpha_column: Option<u32>, attrs_idx: u32) -> Self {
+    pub(crate) fn new(span: TileAlignedSpan, alpha_column: Option<u32>, draw_id: u32) -> Self {
         Self {
             span,
             alpha_column: alpha_column.map(AlphaColumn::new),
-            attrs_idx,
+            draw_id,
         }
     }
 
@@ -110,24 +109,11 @@ impl AlphaColumn {
     }
 }
 
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct PaintFillAttrs {
-    pub paint: Paint,
-    pub blend_mode: BlendMode,
-    pub mask: Option<Mask>,
-    pub draw_id: u32,
-    pub thread_idx: u16,
-    /// See the comment in `CommandBucketer::bucket_commands`.
-    pub origin: (u16, u16),
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct LayerFillAttrs {
     pub(crate) blend_mode: BlendMode,
     pub(crate) opacity: f32,
     pub(crate) mask: Option<Mask>,
-    pub(crate) draw_id: u32,
     /// In case there is any alpha associated with the layer command, this stores
     /// the index of the thread that stores the alpha.
     pub(crate) thread_idx: u8,

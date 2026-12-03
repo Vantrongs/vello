@@ -1,13 +1,13 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::cmd::{DepthFill, LayerFill, LayerFillAttrs, PaintFill, PaintFillAttrs, RenderCmd};
+use super::cmd::{DepthFill, LayerFill, LayerFillAttrs, PaintFill, RenderCmd};
 use super::depth::{DepthSegment, DepthState};
 use crate::coarse::depth;
 use crate::filter::context::FilterContext;
 use crate::kurbo::{Affine, Vec2};
 use crate::peniko::{BlendMode, Extend, ImageQuality, ImageSampler};
-use crate::record::RecordedFill;
+use crate::record::{FillRecorder, PaintFillAttrs, PaintRun};
 use crate::span::TileAlignedSpan;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -18,7 +18,7 @@ use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageSource, IndexedPaint, Paint};
 use vello_common::pixmap::Pixmap;
-use vello_common::record::{LayerClip, LayerProps, Node, RecordedLayer, RecordedLayerKind};
+use vello_common::record::{LayerClip, LayerProps, Node, RecordedLayerKind};
 use vello_common::strip::{Strip, visit_strip_fill_segments};
 use vello_common::tile::Tile;
 use vello_common::util::{Clear, RetainVec, VecPool};
@@ -116,9 +116,9 @@ impl RowState {
     }
 
     #[inline]
-    pub(super) fn push_depth_fill(&mut self, cmd: DepthFill, draw_id: u32) {
+    pub(super) fn push_depth_fill(&mut self, cmd: DepthFill) {
         let span = cmd.span();
-        self.depth.include_span(span, draw_id);
+        self.depth.include_span(span, cmd.draw_id);
         self.depth_cmds.push(cmd);
     }
 
@@ -180,8 +180,10 @@ pub(crate) struct CommandBucketer {
     /// Since this is essentially a 2D-array, we use [`RetainVec`] to preserve inner allocations
     /// upon resetting.
     pub(super) rows: RetainVec<RowState>,
-    pub(crate) paint_fill_attrs: Vec<PaintFillAttrs>,
-    pub(crate) layer_fill_attrs: Vec<LayerFillAttrs>,
+    /// Row commands carry a one-based draw ID. Their kind selects the attribute table.
+    draw_attrs: Vec<u32>,
+    filter_attrs: Vec<PaintFillAttrs>,
+    layer_fill_attrs: Vec<LayerFillAttrs>,
     pub(crate) filter_paints: Vec<EncodedPaint>,
     /// Keeping track of currently active layers to enable lazy layer pushing.
     pub(super) active_layers: Vec<ActiveLayer>,
@@ -189,11 +191,31 @@ pub(crate) struct CommandBucketer {
     occupied_rows_pool: VecPool<usize>,
     /// Scratch space used when replaying clip strips while popping clipped layers.
     occupied_rows_bool_scratch: Vec<bool>,
-    /// A counter to assign monotonically increasing IDs to draws to enable depth buffer rendering.
-    pub(super) next_draw_id: u32,
 }
 
 impl CommandBucketer {
+    fn push_draw(&mut self, attrs_idx: u32) -> u32 {
+        self.draw_attrs.push(attrs_idx);
+        // Zero marks untouched depth buckets.
+        u32::try_from(self.draw_attrs.len()).expect("draw ID overflow")
+    }
+
+    pub(crate) fn paint_attrs<'a>(
+        &'a self,
+        draw_id: u32,
+        runs: &'a [PaintRun],
+    ) -> &'a PaintFillAttrs {
+        let index = self.draw_attrs[draw_id as usize - 1] as usize;
+        match runs.get(index) {
+            Some(run) => &run.attrs,
+            None => &self.filter_attrs[index - runs.len()],
+        }
+    }
+
+    pub(crate) fn layer_attrs(&self, draw_id: u32) -> &LayerFillAttrs {
+        &self.layer_fill_attrs[self.draw_attrs[draw_id as usize - 1] as usize]
+    }
+
     pub(crate) fn from_wh(width: u16, height: u16) -> Self {
         Self::new(RectU16::new(0, 0, width, height))
     }
@@ -212,14 +234,13 @@ impl CommandBucketer {
             viewport,
             clip_bboxes: vec![clip_bbox],
             rows: RetainVec::with_len(num_rows, RowState::new),
-            paint_fill_attrs: Vec::new(),
+            draw_attrs: Vec::new(),
+            filter_attrs: Vec::new(),
             layer_fill_attrs: Vec::new(),
             filter_paints: Vec::new(),
             active_layers: Vec::new(),
             occupied_rows_pool: VecPool::default(),
             occupied_rows_bool_scratch: vec![false; num_rows],
-            // It is important to start at 1, because the depth buffer uses 0 for "no entries yet".
-            next_draw_id: 1,
         }
     }
 
@@ -242,7 +263,7 @@ impl CommandBucketer {
         usize::from(self.clip_bboxes[0].width()) * usize::from(Tile::WIDTH)
     }
 
-    fn viewport_origin(&self) -> (u16, u16) {
+    pub(crate) fn viewport_origin(&self) -> (u16, u16) {
         (
             self.viewport.x0 * Tile::WIDTH,
             self.viewport.y0 * Tile::HEIGHT,
@@ -257,7 +278,8 @@ impl CommandBucketer {
 
         self.rows.clear();
         self.rows.resize_with(num_rows, RowState::new);
-        self.paint_fill_attrs.clear();
+        self.draw_attrs.clear();
+        self.filter_attrs.clear();
         self.layer_fill_attrs.clear();
         self.filter_paints.clear();
         for layer in self.active_layers.drain(..) {
@@ -265,17 +287,9 @@ impl CommandBucketer {
         }
         self.occupied_rows_bool_scratch.clear();
         self.occupied_rows_bool_scratch.resize(num_rows, false);
-        self.next_draw_id = 1;
         self.viewport = viewport;
         self.clip_bboxes.truncate(1);
         self.clip_bboxes[0] = clip_bbox;
-    }
-
-    fn next_draw_id(&mut self) -> u32 {
-        let draw_id = self.next_draw_id;
-        self.next_draw_id += 1;
-
-        draw_id
     }
 
     #[inline(always)]
@@ -294,8 +308,7 @@ impl CommandBucketer {
     pub(crate) fn bucket_commands(
         &mut self,
         nodes: &[Node],
-        draws: &[RecordedFill],
-        layers: &[RecordedLayer],
+        recorder: &FillRecorder,
         strips: &[Strip],
         encoded_paints: &[EncodedPaint],
         filter_ctx: &FilterContext,
@@ -311,28 +324,17 @@ impl CommandBucketer {
         debug_assert_tile_aligned(self.viewport_origin(), "viewport origin");
 
         for node in nodes {
-            for RecordedFill {
-                thread_idx,
-                strip_range,
-                paint,
-                blend_mode,
-                mask,
-            } in node.draws_in(draws)
-            {
-                let draw_id = self.next_draw_id();
-                let attrs = PaintFillAttrs {
-                    paint: paint.clone(),
-                    blend_mode: *blend_mode,
-                    mask: mask.clone(),
-                    draw_id,
-                    thread_idx: *thread_idx,
-                    origin: self.viewport_origin(),
-                };
-                self.generate_fill(&strips[strip_range.clone()], &attrs, encoded_paints);
+            for (attrs_idx, attrs, ranges) in recorder.runs_in(node.draws.clone()) {
+                self.generate_fills(
+                    ranges.iter().map(|range| &strips[range.clone()]),
+                    attrs_idx,
+                    attrs,
+                    encoded_paints,
+                );
             }
 
             if let Some(id) = node.layer {
-                let layer = &layers[id as usize];
+                let layer = &recorder.graph.layers[id as usize];
                 let props = &layer.props;
 
                 match &layer.kind {
@@ -343,8 +345,7 @@ impl CommandBucketer {
                         // layers.
                         self.bucket_commands(
                             &layer.nodes,
-                            draws,
-                            layers,
+                            recorder,
                             strips,
                             encoded_paints,
                             filter_ctx,
@@ -368,6 +369,7 @@ impl CommandBucketer {
                                 pixmap,
                                 *placement,
                                 encoded_paints.len(),
+                                recorder.runs.len(),
                             );
                         }
 
@@ -439,17 +441,14 @@ impl CommandBucketer {
         // need to be generated on a more fine-grained basis, and might in certain cases
         // also require anti-aliasing.
 
+        let draw_id = self.push_draw(self.layer_fill_attrs.len() as u32);
+        self.layer_fill_attrs.push(LayerFillAttrs {
+            blend_mode,
+            opacity,
+            mask: layer.mask,
+            thread_idx: layer.clip.as_ref().map_or(0, |clip| clip.thread_idx),
+        });
         if let Some(clip) = layer.clip {
-            let attrs_idx = self.layer_fill_attrs.len() as u32;
-            let draw_id = self.next_draw_id();
-
-            self.layer_fill_attrs.push(LayerFillAttrs {
-                blend_mode,
-                opacity,
-                mask: layer.mask.clone(),
-                draw_id,
-                thread_idx: clip.thread_idx,
-            });
             self.clip_bboxes.pop();
 
             // Note: The clip strips themselves are still in viewport space, not in local space.
@@ -478,7 +477,7 @@ impl CommandBucketer {
                 |bucketer, fill| {
                     if bucketer.occupied_rows_bool_scratch[fill.row_idx] {
                         bucketer.rows[fill.row_idx].push_cmd(RenderCmd::LayerFill(LayerFill::new(
-                            fill.span, None, attrs_idx,
+                            fill.span, None, draw_id,
                         )));
                     }
                 },
@@ -487,7 +486,7 @@ impl CommandBucketer {
                         bucketer.rows[fill.row_idx].push_cmd(RenderCmd::LayerFill(LayerFill::new(
                             fill.span,
                             Some(fill.alpha_column),
-                            attrs_idx,
+                            draw_id,
                         )));
                     }
                 },
@@ -501,17 +500,6 @@ impl CommandBucketer {
 
             self.occupied_rows_pool.submit(layer.occupied_rows);
         } else {
-            let attrs_idx = self.layer_fill_attrs.len() as u32;
-            let draw_id = self.next_draw_id();
-
-            self.layer_fill_attrs.push(LayerFillAttrs {
-                blend_mode,
-                opacity,
-                mask: layer.mask.clone(),
-                draw_id,
-                thread_idx: 0,
-            });
-
             let destructive = blend_mode.is_destructive();
             for row_idx in layer.occupied_rows.drain(..) {
                 let row = &mut self.rows[row_idx];
@@ -525,7 +513,7 @@ impl CommandBucketer {
                         .and_then(|span| span.intersect(layer.span))
                 };
                 if let Some(span) = span {
-                    row.push_cmd(RenderCmd::LayerFill(LayerFill::new(span, None, attrs_idx)));
+                    row.push_cmd(RenderCmd::LayerFill(LayerFill::new(span, None, draw_id)));
                 }
                 row.pop_buf();
             }
@@ -539,8 +527,8 @@ impl CommandBucketer {
         pixmap: Arc<Pixmap>,
         placement: FilterLayerPlacement,
         static_paint_count: usize,
+        run_count: usize,
     ) {
-        let origin = self.viewport_origin();
         let dest_bbox = placement.dest_bbox();
         let src_sample_shift = placement.src_origin();
 
@@ -574,7 +562,6 @@ impl CommandBucketer {
             return;
         }
 
-        let draw_id = self.next_draw_id();
         let span = Self::bbox_span(clipped_dest_bbox);
         let paint_idx = static_paint_count + self.filter_paints.len();
         self.filter_paints.push(EncodedPaint::Image(EncodedImage {
@@ -591,63 +578,57 @@ impl CommandBucketer {
             y_advance: Vec2::new(0.0, 1.0),
             tint: None,
         }));
-        let attrs_idx = self.paint_fill_attrs.len() as u32;
-        self.paint_fill_attrs.push(PaintFillAttrs {
+        let attrs_idx = u32::try_from(run_count + self.filter_attrs.len())
+            .expect("paint attribute index overflow");
+        let draw_id = self.push_draw(attrs_idx);
+        self.filter_attrs.push(PaintFillAttrs {
             paint: Paint::Indexed(IndexedPaint::new(paint_idx)),
             blend_mode: BlendMode::default(),
             mask: None,
-            draw_id,
             thread_idx: 0,
-            origin,
         });
         let row_start = usize::from(clipped_dest_bbox.y0);
         let row_end = usize::from(clipped_dest_bbox.y1);
         for row_idx in row_start..row_end {
-            self.push_fill(GeneratedFill { row_idx, span }, attrs_idx, None);
+            self.push_fill(GeneratedFill { row_idx, span }, draw_id, false);
         }
     }
 
-    pub(crate) fn generate_fill(
+    fn generate_fills<'a>(
         &mut self,
-        strip_buf: &[Strip],
+        draws: impl IntoIterator<Item = &'a [Strip]>,
+        attrs_idx: u32,
         attrs: &PaintFillAttrs,
         encoded_paints: &[EncodedPaint],
     ) {
-        if strip_buf.is_empty() {
-            return;
-        }
-
-        debug_assert_ne!(attrs.draw_id, 0, "fill draw IDs should start at 1");
-
-        let attrs_idx = self.paint_fill_attrs.len() as u32;
-        self.paint_fill_attrs.push(attrs.clone());
-
-        let draw_id =
+        let write_depth =
             // While in certain cases it _might_ be okay to use depth culling while inside of
             // a layer, it can get very finicky with blend modes etc., so we just outright
             // reject those for now.
-            (self.active_layers.is_empty()
+            self.active_layers.is_empty()
                 && attrs.blend_mode == BlendMode::default()
                 && attrs.mask.is_none()
-                && !attrs.paint.may_have_transparency(encoded_paints))
-                .then_some(attrs.draw_id);
+                && !attrs.paint.may_have_transparency(encoded_paints);
 
-        self.generate(
-            strip_buf,
-            |bucketer, fill| {
-                // `push_fill` already calls `ensure_row_layers` so no need to call it twice.
-                bucketer.push_fill(fill, attrs_idx, draw_id);
-            },
-            |bucketer, fill| {
-                let row_idx = fill.row_idx;
-                bucketer.ensure_row_layers(row_idx);
-                bucketer.rows[row_idx].push_cmd(RenderCmd::PaintFill(PaintFill::new(
-                    fill.span,
-                    Some(fill.alpha_column),
-                    attrs_idx,
-                )));
-            },
-        );
+        for strip_buf in draws {
+            let draw_id = self.push_draw(attrs_idx);
+            self.generate(
+                strip_buf,
+                |bucketer, fill| {
+                    // `push_fill` already calls `ensure_row_layers` so no need to call it twice.
+                    bucketer.push_fill(fill, draw_id, write_depth);
+                },
+                |bucketer, fill| {
+                    let row_idx = fill.row_idx;
+                    bucketer.ensure_row_layers(row_idx);
+                    bucketer.rows[row_idx].push_cmd(RenderCmd::PaintFill(PaintFill::new(
+                        fill.span,
+                        Some(fill.alpha_column),
+                        draw_id,
+                    )));
+                },
+            );
+        }
     }
 
     pub(crate) fn generate<F, A>(
@@ -722,27 +703,24 @@ impl CommandBucketer {
         );
     }
 
-    /// Note: If depth-culling should be disabled, pass `None` to `draw_id`.
-    fn push_fill(&mut self, fill: GeneratedFill, attrs_idx: u32, draw_id: Option<u32>) {
+    fn push_fill(&mut self, fill: GeneratedFill, draw_id: u32, write_depth: bool) {
         self.ensure_row_layers(fill.row_idx);
         let row = &mut self.rows[fill.row_idx];
-        let draw_id = draw_id.filter(|_| row.layer_depth == 0);
-
-        let Some(draw_id) = draw_id else {
+        if !write_depth || row.layer_depth != 0 {
             // If depth-culling is disabled, we can just push it as a single contiguous command.
             row.push_cmd(RenderCmd::PaintFill(PaintFill::new(
-                fill.span, None, attrs_idx,
+                fill.span, None, draw_id,
             )));
 
             return;
-        };
+        }
 
         depth::split_opaque_span(fill.span, |segment| match segment {
             DepthSegment::Regular(span) => {
-                row.push_cmd(RenderCmd::PaintFill(PaintFill::new(span, None, attrs_idx)));
+                row.push_cmd(RenderCmd::PaintFill(PaintFill::new(span, None, draw_id)));
             }
             DepthSegment::Opaque(bucket_range) => {
-                row.push_depth_fill(DepthFill::new(bucket_range, attrs_idx), draw_id);
+                row.push_depth_fill(DepthFill::new(bucket_range, draw_id));
             }
         });
     }
@@ -779,8 +757,9 @@ pub(crate) struct GeneratedAlphaFill {
 mod tests {
     use super::LayerClip;
     use crate::coarse::CommandBucketer;
-    use crate::coarse::cmd::{PaintFillAttrs, RenderCmd};
+    use crate::coarse::cmd::RenderCmd;
     use crate::coarse::depth::{BucketRange, DEPTH_BUCKET_WIDTH};
+    use crate::record::PaintFillAttrs;
     use alloc::vec;
     use alloc::vec::Vec;
     use vello_common::color::palette::css::{BLUE, RED};
@@ -801,9 +780,7 @@ mod tests {
             paint,
             blend_mode: BlendMode::default(),
             mask: None,
-            draw_id: 1,
             thread_idx: 0,
-            origin: (0, 0),
         }
     }
 
@@ -867,7 +844,7 @@ mod tests {
         ];
 
         bucketer.push_layer(&layer_props());
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
 
         let row = &bucketer.rows()[0];
         assert_eq!(row.depth_cmds.len(), 0);
@@ -884,7 +861,7 @@ mod tests {
         let strips = [Strip::new(0, 0, 0, false), Strip::new(12, 0, 48, false)];
 
         bucketer.push_layer(&clipped_layer_props(RectU16::new(4, 0, 8, 4)));
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
 
         let row = &bucketer.rows()[0];
         assert_eq!(row.render_cmds.len(), 2);
@@ -905,7 +882,7 @@ mod tests {
 
         bucketer.push_layer(&clipped_layer_props(RectU16::new(0, 0, 4, 4)));
         bucketer.push_layer(&clipped_layer_props(RectU16::new(8, 0, 12, 4)));
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
 
         assert!(bucketer.rows().iter().all(|row| row.render_cmds.is_empty()));
     }
@@ -945,7 +922,7 @@ mod tests {
         let strips = solid_strips(8, 16);
 
         bucketer.push_layer(&layer_props());
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
         bucketer.pop_layer(&strips);
 
         assert_eq!(layer_spans(&bucketer), (vec![(8, 16)], vec![(8, 16)]));
@@ -957,9 +934,9 @@ mod tests {
         let (outer, inner) = (solid_strips(8, 16), solid_strips(40, 48));
 
         bucketer.push_layer(&layer_props());
-        bucketer.generate_fill(&outer, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&outer[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
         bucketer.push_layer(&layer_props());
-        bucketer.generate_fill(&inner, &fill_attrs(Paint::Solid(color(BLUE))), &[]);
+        bucketer.generate_fills([&inner[..]], 0, &fill_attrs(Paint::Solid(color(BLUE))), &[]);
         bucketer.pop_layer(&inner);
         bucketer.pop_layer(&outer);
 
@@ -978,7 +955,7 @@ mod tests {
             blend_mode: BlendMode::new(Mix::Normal, Compose::SrcIn),
             ..layer_props()
         });
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
         bucketer.pop_layer(&strips);
 
         assert_eq!(layer_spans(&bucketer), (vec![(0, 64)], vec![(0, 64)]));
@@ -1000,7 +977,7 @@ mod tests {
         let mut bucketer = CommandBucketer::from_wh(end, 4);
         let strips = [Strip::new(4, 0, 0, false), Strip::new(end, 0, 0, true)];
 
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
 
         let row = &bucketer.rows()[0];
         assert_eq!(row.depth_cmds.len(), 1);
@@ -1015,6 +992,28 @@ mod tests {
     }
 
     #[test]
+    fn paint_run_keeps_draw_order_in_both_row_streams() {
+        let end = DEPTH_BUCKET_WIDTH + Tile::WIDTH;
+        let mut bucketer = CommandBucketer::from_wh(end, Tile::HEIGHT);
+        let strips = [Strip::new(0, 0, 0, false), Strip::new(end, 0, 0, true)];
+        let attrs = fill_attrs(Paint::Solid(color(RED)));
+        bucketer.generate_fills([&strips[..]; 2], 0, &attrs, &[]);
+
+        let row = &bucketer.rows()[0];
+        let [first, second] = row.depth_cmds.as_slice() else {
+            panic!("expected two depth fills")
+        };
+        assert_eq!([first.draw_id, second.draw_id], [1, 2]);
+        let [RenderCmd::PaintFill(first), RenderCmd::PaintFill(second)] =
+            row.render_cmds.as_slice()
+        else {
+            panic!("expected two edge fills")
+        };
+        assert_eq!([first.draw_id, second.draw_id], [1, 2]);
+        assert_eq!(bucketer.draw_attrs, [0, 0]);
+    }
+
+    #[test]
     fn non_opaque_fill_uses_regular_commands() {
         let mut bucketer = CommandBucketer::from_wh(DEPTH_BUCKET_WIDTH, 4);
         let strips = [
@@ -1022,8 +1021,9 @@ mod tests {
             Strip::new(DEPTH_BUCKET_WIDTH, 0, 0, true),
         ];
 
-        bucketer.generate_fill(
-            &strips,
+        bucketer.generate_fills(
+            [&strips[..]],
+            0,
             &fill_attrs(Paint::Solid(color(BLUE.with_alpha(0.5)))),
             &[],
         );
@@ -1048,7 +1048,7 @@ mod tests {
             Strip::new(40, 32, 0, false),
             Strip::new(72, 32, 32 * usize::from(Tile::HEIGHT), false),
         ];
-        bucketer.generate_fill(&strips, &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills([&strips[..]], 0, &fill_attrs(Paint::Solid(color(RED))), &[]);
 
         let row = &bucketer.rows()[0];
 
@@ -1086,7 +1086,12 @@ mod tests {
             RectU16::new(0, 0, 16, 40),
             2..6,
         ));
-        bucketer.generate_fill(&strips[0..2], &fill_attrs(Paint::Solid(color(RED))), &[]);
+        bucketer.generate_fills(
+            [&strips[0..2]],
+            0,
+            &fill_attrs(Paint::Solid(color(RED))),
+            &[],
+        );
         bucketer.pop_layer(&strips);
 
         let row = &bucketer.rows()[0];

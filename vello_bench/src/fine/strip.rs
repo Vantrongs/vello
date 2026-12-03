@@ -67,9 +67,7 @@ fn strip_single<S: Simd, N: FineKernel<S>>(
         paint: paint.clone(),
         blend_mode: default_blend(),
         mask: None,
-        draw_id: 1,
         thread_idx: 0,
-        origin: (0, 0),
     };
 
     for _ in 0..BENCH_WIDTH * Tile::HEIGHT {

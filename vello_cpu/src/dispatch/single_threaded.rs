@@ -9,7 +9,7 @@ use crate::filter::context::FilterContext;
 use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
-use crate::record::RecordedFill;
+use crate::record::{FillRecorder, PaintFillAttrs, RecordedFill};
 use crate::region::Regions;
 use core::cell::RefCell;
 use vello_common::TargetInit;
@@ -21,9 +21,7 @@ use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint, PremulColor};
 use vello_common::pixmap::{Pixmap, PixmapMut};
-use vello_common::record::{
-    CommandRecorder, LayerClip, LayerProps, Node, PoppedLayer, RecordedLayerKind,
-};
+use vello_common::record::{LayerClip, LayerProps, Node, PoppedLayer, RecordedLayerKind};
 use vello_common::strip_generator::{GenerationMode, StripStorage};
 use vello_common::util::strip_bbox;
 use vello_common::viewport::ViewportState;
@@ -36,7 +34,7 @@ pub(crate) struct SingleThreadedDispatcher {
     /// Viewport state.
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
-    recorder: CommandRecorder<RecordedFill>,
+    recorder: FillRecorder,
     /// Storage for generated strips and alpha coverage data.
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
@@ -54,9 +52,7 @@ impl SingleThreadedDispatcher {
         Self {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
             viewport: ViewportState::new(width, height, level),
-            recorder: CommandRecorder::with_scene_size(vello_common::geometry::SizeU16::from_wh(
-                width, height,
-            )),
+            recorder: FillRecorder::new(vello_common::geometry::SizeU16::from_wh(width, height)),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
         }
@@ -121,14 +117,14 @@ impl SingleThreadedDispatcher {
 
         self.bucket_and_rasterize::<S, F>(
             simd,
-            &self.recorder.nodes,
+            &self.recorder.graph.nodes,
             RectU16::new(0, 0, scene_width, scene_height),
             &filters,
             target,
             params,
             (0, 0),
             target_init,
-            self.recorder.root_is_blend_target,
+            self.recorder.graph.root_is_blend_target,
             encoded_paints,
             image_resolver,
         );
@@ -152,8 +148,7 @@ impl SingleThreadedDispatcher {
         bucketer.reset(viewport);
         bucketer.bucket_commands(
             cmds,
-            &self.recorder.draws,
-            &self.recorder.layers,
+            &self.recorder,
             &self.strip_storage.strips,
             encoded_paints,
             filter_ctx,
@@ -175,6 +170,7 @@ impl SingleThreadedDispatcher {
         Self::rasterize_target::<S, F>(
             simd,
             &bucketer,
+            &self.recorder.runs,
             resources,
             &mut regions,
             mask_origin,
@@ -186,6 +182,7 @@ impl SingleThreadedDispatcher {
     fn rasterize_target<S: Simd, F: FineKernel<S>>(
         simd: S,
         bucketer: &CommandBucketer,
+        runs: &[crate::record::PaintRun],
         resources: FineResources<'_>,
         regions: &mut Regions<'_>,
         mask_origin: (i64, i64),
@@ -202,6 +199,7 @@ impl SingleThreadedDispatcher {
                 &mut depth,
                 region,
                 bucketer,
+                runs,
                 resources,
                 target_init,
                 root_is_blend_target,
@@ -209,17 +207,11 @@ impl SingleThreadedDispatcher {
         });
     }
 
-    fn record_fill(
-        &mut self,
-        strip_start: usize,
-        paint: Paint,
-        blend_mode: BlendMode,
-        mask: Option<Mask>,
-    ) {
+    fn record_fill(&mut self, strip_start: usize, attrs: PaintFillAttrs) {
         let strip_end = self.strip_storage.strips.len();
         let strip_range = strip_start..strip_end;
         let strips = &self.strip_storage.strips[strip_range.start..strip_range.end];
-        let draw = RecordedFill::new(0, strip_range, paint, blend_mode, mask);
+        let draw = RecordedFill { strip_range, attrs };
 
         self.recorder.push_draw(draw, strips);
     }
@@ -231,16 +223,16 @@ impl SingleThreadedDispatcher {
         image_resolver: &dyn ImageResolver,
     ) -> FilterContext {
         // TODO: Reuse across frames so that pixmaps can be reused.
-        let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
+        let mut filter_ctx = FilterContext::new(self.recorder.graph.layers.len());
         // We record filter layers upon "push", so nested filter layers get added after their
         // parents. Subsequent sibling filter layers also get added after the previous layer they
         // are composited into. Therefore, iterating in reverse order is enough to ensure that all
         // dependencies have been rendered before they are invoked.
-        for id in self.recorder.filter_layers.iter().rev().copied() {
+        for id in self.recorder.graph.filter_layers.iter().rev().copied() {
             let RecordedLayerKind::Filter {
                 filter_data: filter_plan,
                 placement,
-            } = &self.recorder.layers[id as usize].kind
+            } = &self.recorder.graph.layers[id as usize].kind
             else {
                 unreachable!("filter_layers only contains filter layers");
             };
@@ -261,7 +253,7 @@ impl SingleThreadedDispatcher {
 
             self.bucket_and_rasterize::<S, F>(
                 simd,
-                &self.recorder.layers[id as usize].nodes,
+                &self.recorder.graph.layers[id as usize].nodes,
                 pixmap_bbox,
                 &filter_ctx,
                 (&mut pixmap).into(),
@@ -300,7 +292,7 @@ impl SingleThreadedDispatcher {
 
 impl Dispatcher for SingleThreadedDispatcher {
     fn has_layers(&self) -> bool {
-        self.recorder.has_layers()
+        self.recorder.graph.has_layers()
     }
 
     fn fill_path(
@@ -326,7 +318,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     clip_path.map(|clip| clip.path),
                 );
             });
-        self.record_fill(strip_start, paint, blend_mode, mask);
+        self.record_fill(strip_start, PaintFillAttrs::new(0, paint, blend_mode, mask));
     }
 
     fn try_stroke_path(
@@ -340,7 +332,8 @@ impl Dispatcher for SingleThreadedDispatcher {
         mask: Option<Mask>,
         budget: &vello_common::path_budget::PathBudget,
     ) -> Result<(), vello_common::path_budget::CapacityExceeded> {
-        self.recorder.reserve_draws(1, budget)?;
+        let attrs = PaintFillAttrs::new(0, paint, blend_mode, mask);
+        self.recorder.reserve_draw(0, &attrs, budget)?;
         let start = self.strip_storage.strips.len();
         self.viewport.with_generator_and_clip(|generator, clip| {
             generator.try_generate_stroke(
@@ -353,7 +346,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                 budget,
             )
         })?;
-        self.record_fill(start, paint, blend_mode, mask);
+        self.record_fill(start, attrs);
         Ok(())
     }
     fn stroke_path(
@@ -379,7 +372,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     clip_path.map(|clip| clip.path),
                 );
             });
-        self.record_fill(strip_start, paint, blend_mode, mask);
+        self.record_fill(strip_start, PaintFillAttrs::new(0, paint, blend_mode, mask));
     }
 
     fn fill_rect_fast(
@@ -395,7 +388,7 @@ impl Dispatcher for SingleThreadedDispatcher {
             .with_generator_and_clip(|strip_generator, clip_path| {
                 strip_generator.generate_filled_rect_fast(rect, strip_storage, clip_path);
             });
-        self.record_fill(strip_start, paint, blend_mode, mask);
+        self.record_fill(strip_start, PaintFillAttrs::new(0, paint, blend_mode, mask));
     }
 
     fn push_layer(
@@ -436,7 +429,7 @@ impl Dispatcher for SingleThreadedDispatcher {
             self.viewport.push_root_viewport(filter_data);
         }
 
-        self.recorder.push_layer(
+        self.recorder.graph.push_layer(
             LayerProps {
                 blend_mode,
                 opacity,
@@ -448,7 +441,7 @@ impl Dispatcher for SingleThreadedDispatcher {
     }
 
     fn pop_layer(&mut self) {
-        match self.recorder.pop_layer() {
+        match self.recorder.graph.pop_layer() {
             PoppedLayer::Regular => {}
             PoppedLayer::Filter => {
                 self.viewport.pop_root_viewport();
@@ -463,7 +456,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         }
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder
-            .reset_with_scene_size(vello_common::geometry::SizeU16::from_wh(width, height));
+            .reset(vello_common::geometry::SizeU16::from_wh(width, height));
         self.strip_storage.clear();
         self.viewport.reset(width, height);
     }
@@ -624,15 +617,15 @@ mod tests {
 
         // Ensure there is data to clear.
         assert!(!dispatcher.strip_storage.strips.is_empty());
-        assert!(!dispatcher.recorder.nodes.is_empty());
+        assert!(!dispatcher.recorder.graph.nodes.is_empty());
 
         dispatcher.reset(100, 100, false);
 
         // Verify all buffers are cleared.
         assert!(dispatcher.strip_storage.strips.is_empty());
         assert!(dispatcher.strip_storage.alphas.is_empty());
-        assert!(dispatcher.recorder.nodes.is_empty());
-        assert!(dispatcher.recorder.layers.is_empty());
+        assert!(dispatcher.recorder.graph.nodes.is_empty());
+        assert!(dispatcher.recorder.graph.layers.is_empty());
         assert!(!dispatcher.viewport.has_root_viewports());
     }
 }

@@ -48,7 +48,7 @@ use vello_common::tile::Tile;
 use vello_common::util::{VecPool, f32_to_u8};
 
 #[doc(hidden)]
-pub use crate::coarse::PaintFillAttrs;
+pub use crate::record::PaintFillAttrs;
 #[doc(hidden)]
 pub use crate::span::Span;
 #[doc(hidden)]
@@ -475,6 +475,7 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     depth: &mut DepthBuffer,
     region: &mut Region<'_>,
     bucketer: &CommandBucketer,
+    runs: &[crate::record::PaintRun],
     resources: FineResources<'_>,
     mut target_init: TargetInit<PremulColor>,
     root_is_blend_target: bool,
@@ -484,6 +485,7 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     let span = region.span().tile_aligned();
 
     fine.set_row_y(scene_y);
+    fine.set_paint_offset(bucketer.viewport_origin());
     fine.buffer_span = span;
     depth.clear();
 
@@ -508,9 +510,9 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
 
     // Render depth-buffer commands front-to-back, with depth-buffer read and write.
     for &cmd in row.depth_cmds.iter().rev() {
-        let attrs = &bucketer.paint_fill_attrs[cmd.attrs_idx as usize];
+        let attrs = bucketer.paint_attrs(cmd.draw_id, runs);
 
-        depth.for_each_unset_run_and_write(cmd.bucket_range(), attrs.draw_id, |bucket_range| {
+        depth.for_each_unset_run_and_write(cmd.bucket_range(), cmd.draw_id, |bucket_range| {
             if let Some(span) = bucket_range.span().intersect(fine.buffer_span) {
                 fine.paint_fill(span, attrs, resources, None);
             }
@@ -522,7 +524,7 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
 
     // Render the main commands back-to-front, with depth-buffer read.
     for cmd in &row.render_cmds {
-        fine.run_cmd(*cmd, bucketer, row, scene_y, resources, depth);
+        fine.run_cmd(*cmd, bucketer, runs, row, scene_y, resources, depth);
     }
 
     if isolate_bg {
@@ -731,6 +733,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         &mut self,
         cmd: RenderCmd,
         bucketer: &CommandBucketer,
+        runs: &[crate::record::PaintRun],
         row: &RowState,
         row_y: u16,
         resources: FineResources<'_>,
@@ -738,7 +741,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     ) {
         match cmd {
             RenderCmd::PaintFill(cmd) => {
-                let attrs = &bucketer.paint_fill_attrs[cmd.attrs_idx as usize];
+                let attrs = bucketer.paint_attrs(cmd.draw_id, runs);
                 let alpha_buffer = resources.alpha_buffers[attrs.thread_idx as usize];
 
                 let Some(span) = cmd.span.intersect(self.buffer_span) else {
@@ -759,8 +762,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 // Avoid using depth buffer if it's trivially skippable,
                 // since it's generally cheaper to not use it at all than consult it just to be
                 // returned the same span.
-                if !row.can_skip_depth(span, attrs.draw_id) {
-                    depth.for_each_visible_run(span, attrs.draw_id, |span| {
+                if !row.can_skip_depth(span, cmd.draw_id) {
+                    depth.for_each_visible_run(span, cmd.draw_id, |span| {
                         paint_fill(self, span);
                     });
                 } else {
@@ -774,7 +777,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     return;
                 };
 
-                let attrs = &bucketer.layer_fill_attrs[cmd.attrs_idx as usize];
+                let attrs = bucketer.layer_attrs(cmd.draw_id);
                 let alpha_buffer = resources.alpha_buffers[attrs.thread_idx as usize];
 
                 let layer_fill = |fine: &mut Self, span: TileAlignedSpan| {
@@ -796,8 +799,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 };
 
                 // Same as for paint fills.
-                if !row.can_skip_depth(span, attrs.draw_id) {
-                    depth.for_each_visible_run(span, attrs.draw_id, |span| {
+                if !row.can_skip_depth(span, cmd.draw_id) {
+                    depth.for_each_visible_run(span, cmd.draw_id, |span| {
                         layer_fill(self, span);
                     });
                 } else {
@@ -891,7 +894,6 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         resources: FineResources<'_>,
         alphas: Option<&[u8]>,
     ) {
-        self.set_paint_offset(attrs.origin);
         match &attrs.paint {
             Paint::Solid(color) => {
                 self.solid_fill(span, *color, attrs, alphas);

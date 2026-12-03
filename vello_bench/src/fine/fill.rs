@@ -63,9 +63,7 @@ pub(crate) fn fill_single<S: Simd, N: FineKernel<S>>(
         paint: paint.clone(),
         blend_mode,
         mask: None,
-        draw_id: 1,
         thread_idx: 0,
-        origin: (0, 0),
     };
 
     b.iter(|| {

@@ -447,7 +447,7 @@ fn snapped_scene_size(width: u16, height: u16) -> SizeU16 {
     )
 }
 
-impl<D: Drawable> CommandRecorder<D> {
+impl<D> CommandRecorder<D> {
     /// Reserve storage for consecutive draws in the current layer, including pending draws.
     pub fn reserve_draws(
         &mut self,
@@ -483,7 +483,21 @@ impl<D: Drawable> CommandRecorder<D> {
 
     /// Push a draw command.
     #[inline]
-    pub fn push_draw(&mut self, draw: D, strips: &[Strip]) {
+    pub fn push_draw(&mut self, draw: D, strips: &[Strip])
+    where
+        D: Drawable,
+    {
+        self.push_draw_with(draw, strips, |draw| draw);
+    }
+
+    /// Record the draw's layer bounds and blend behavior before storing its compact representation.
+    #[inline]
+    pub fn push_draw_with<T: Drawable>(
+        &mut self,
+        draw: T,
+        strips: &[Strip],
+        store: impl FnOnce(T) -> D,
+    ) {
         if self.active_layer.is_none()
             && draw
                 .blend_mode()
@@ -494,7 +508,7 @@ impl<D: Drawable> CommandRecorder<D> {
 
         self.record_bbox(|| draw.bbox(strips));
         let draw_idx = self.draws.len() as u32;
-        self.draws.push(draw);
+        self.draws.push(store(draw));
 
         match self.active_node_mut() {
             Some(node) if node.layer.is_none() && node.draws.end == draw_idx => {

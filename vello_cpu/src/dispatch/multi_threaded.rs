@@ -11,7 +11,7 @@ use crate::filter::context::FilterContext;
 use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
 use crate::kurbo::{Affine, BezPath, PathEl, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
-use crate::record::RecordedFill;
+use crate::record::{FillRecorder, PaintFillAttrs, RecordedFill};
 use crate::region::Regions;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -32,7 +32,7 @@ use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint, PremulColor};
 use vello_common::pixmap::PixmapMut;
-use vello_common::record::{CommandRecorder, LayerClip, LayerProps, PoppedLayer};
+use vello_common::record::{LayerClip, LayerProps, PoppedLayer};
 use vello_common::strip::Strip;
 use vello_common::strip_generator::{GenerationMode, StripGenerator, StripStorage};
 
@@ -56,7 +56,7 @@ type RecordedCommandReceiver = ordered_channel::Receiver<RecordedCommandTask>;
 pub(crate) struct MultiThreadedDispatcher {
     bucketer: Mutex<CommandBucketer>,
     clip_context: ClipContext,
-    recorder: CommandRecorder<RecordedFill>,
+    recorder: FillRecorder,
     strip_storage: StripStorage,
     /// The thread pool that is used for dispatching tasks.
     thread_pool: Arc<ThreadPool>,
@@ -167,9 +167,7 @@ impl MultiThreadedDispatcher {
             flushed,
             workers,
             clip_context: ClipContext::new(),
-            recorder: CommandRecorder::with_scene_size(vello_common::geometry::SizeU16::from_wh(
-                width, height,
-            )),
+            recorder: FillRecorder::new(vello_common::geometry::SizeU16::from_wh(width, height)),
             task_sender: None,
             recorded_command_receiver: None,
             strip_generator: StripGenerator::new(width, height, level),
@@ -376,13 +374,15 @@ impl MultiThreadedDispatcher {
                                 );
                                 let strips =
                                     &self.strip_storage.strips[strip_range.start..strip_range.end];
-                                let draw = RecordedFill::new(
-                                    u16::from(thread_id),
+                                let draw = RecordedFill {
                                     strip_range,
-                                    paint.clone(),
-                                    blend_mode,
-                                    mask,
-                                );
+                                    attrs: PaintFillAttrs::new(
+                                        u16::from(thread_id),
+                                        paint,
+                                        blend_mode,
+                                        mask,
+                                    ),
+                                };
 
                                 self.recorder.push_draw(draw, strips);
                             }
@@ -406,7 +406,7 @@ impl MultiThreadedDispatcher {
                                     }
                                 });
 
-                                self.recorder.push_layer(
+                                self.recorder.graph.push_layer(
                                     LayerProps {
                                         blend_mode,
                                         opacity,
@@ -416,7 +416,7 @@ impl MultiThreadedDispatcher {
                                     None,
                                 );
                             }
-                            RecordedCommand::PopLayer => match self.recorder.pop_layer() {
+                            RecordedCommand::PopLayer => match self.recorder.graph.pop_layer() {
                                 PoppedLayer::Regular => {}
                                 PoppedLayer::Filter => {
                                     unreachable!("filters are not supported by MT")
@@ -450,9 +450,8 @@ impl MultiThreadedDispatcher {
         bucketer.reset(RectU16::new(0, 0, scene_width, scene_height));
         let target_init = settings.target_init.map(PremulColor::from_alpha_color);
         bucketer.bucket_commands(
-            &self.recorder.nodes,
-            &self.recorder.draws,
-            &self.recorder.layers,
+            &self.recorder.graph.nodes,
+            &self.recorder,
             &self.strip_storage.strips,
             encoded_paints,
             &filters,
@@ -500,9 +499,10 @@ impl MultiThreadedDispatcher {
                         depth,
                         region,
                         &bucketer,
+                        &self.recorder.runs,
                         resources,
                         target_init,
-                        self.recorder.root_is_blend_target,
+                        self.recorder.graph.root_is_blend_target,
                     );
                 });
             });
@@ -556,8 +556,9 @@ impl Dispatcher for MultiThreadedDispatcher {
         if self.pending_layer_changes != 0 {
             self.flush();
         }
+        let attrs = PaintFillAttrs::new(self.num_threads, paint, blend_mode, mask);
         self.recorder
-            .reserve_draws(self.pending_draws + 1, budget)?;
+            .reserve_draw(self.pending_draws, &attrs, budget)?;
         if !self.flushed {
             let batch = &mut self.allocation_group;
             budget.reserve(&mut batch.render_tasks, 1)?;
@@ -574,7 +575,10 @@ impl Dispatcher for MultiThreadedDispatcher {
             budget,
         )?;
         let range = start..self.strip_storage.strips.len();
-        let draw = RecordedFill::new(self.num_threads, range.clone(), paint, blend_mode, mask);
+        let draw = RecordedFill {
+            strip_range: range.clone(),
+            attrs,
+        };
         if self.flushed {
             self.recorder
                 .push_draw(draw, &self.strip_storage.strips[range]);
@@ -677,7 +681,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         // Bucketer will be reset lazily during rasterization with the active viewport.
         self.clip_context.reset();
         self.recorder
-            .reset_with_scene_size(vello_common::geometry::SizeU16::from_wh(width, height));
+            .reset(vello_common::geometry::SizeU16::from_wh(width, height));
         self.strip_storage.clear();
         self.allocation_group.clear();
         self.batch_cost = 0.0;
