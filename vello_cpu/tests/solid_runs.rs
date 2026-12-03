@@ -171,3 +171,44 @@ fn state_transitions_and_worker_coverage_match_individual_draws_after_reset() {
         }
     }
 }
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn queued_prepared_strokes_share_reserved_run_capacity() {
+    let path = line();
+    let rect = Rect::new(0.25, 2.5, 6.75, 12.5);
+    let paint = css::BLUE.with_alpha(0.375);
+    let mut ctx = context(2);
+    // Warm both sides of the worker batch exchange using only ordinary draws.
+    for _ in 0..2 {
+        for _ in 0..32 {
+            ctx.fill_rect(&rect);
+        }
+        ctx.flush();
+        ctx.reset();
+    }
+    // Warm the caller's geometry and the graph with a single paint run.
+    let warm = PathBudget::new(usize::MAX);
+    for _ in 0..32 {
+        ctx.try_stroke_path(&path, &warm).unwrap();
+    }
+    ctx.reset();
+
+    let mut reference = context(0);
+    for scene in [&mut ctx, &mut reference] {
+        scene.set_paint(paint);
+        scene.fill_rect(&rect);
+    }
+    for i in 0..12 {
+        let shift = Affine::translate((0., f64::from(i) * 0.25));
+        ctx.set_transform(shift);
+        ctx.try_stroke_path(&path, &PathBudget::new(0))
+            .expect("the pending worker fill and prepared stroke run fit warmed storage");
+        reference.set_transform(shift);
+        reference.stroke_path(&path);
+    }
+    assert_eq!(
+        render(&mut ctx, RenderMode::default()).data(),
+        render(&mut reference, RenderMode::default()).data()
+    );
+}

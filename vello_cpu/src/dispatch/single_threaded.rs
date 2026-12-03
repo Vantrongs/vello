@@ -333,7 +333,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         budget: &vello_common::path_budget::PathBudget,
     ) -> Result<(), vello_common::path_budget::CapacityExceeded> {
         let attrs = PaintFillAttrs::new(0, paint, blend_mode, mask);
-        self.recorder.reserve_draw(0, &attrs, budget)?;
+        self.recorder.reserve_draw(&attrs, budget)?;
         let start = self.strip_storage.strips.len();
         self.viewport.with_generator_and_clip(|generator, clip| {
             generator.try_generate_stroke(

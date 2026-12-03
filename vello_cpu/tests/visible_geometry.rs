@@ -1255,7 +1255,6 @@ fn prepared_batch_under_a_complex_clip_matches_single_thread() {
 
 #[test]
 fn compact_cad_stroke_heap() {
-    use std::time::Instant;
     use vello_cpu::RenderSettings;
     use vello_cpu::kurbo::Stroke;
     use vello_cpu::path_budget::PathBudget;
@@ -1276,8 +1275,7 @@ fn compact_cad_stroke_heap() {
     ctx.set_stroke(Stroke::new(0.75));
     ctx.set_paint(BLACK);
     let budget = PathBudget::new(usize::MAX);
-    let start = Instant::now();
-    let (raster, stats) = measure(|| {
+    let ((), stats) = measure(|| {
         for i in 0..330_000 {
             ctx.set_transform(Affine::translate((
                 f64::from(i % 123),
@@ -1286,16 +1284,8 @@ fn compact_cad_stroke_heap() {
             ctx.try_stroke_path(&line, &budget).unwrap();
         }
         ctx.flush();
-        let raster = Instant::now();
         ctx.render(&mut pixmap, &mut resources);
-        raster.elapsed()
     });
-    eprintln!(
-        "330000 strokes: total {:?}, raster {raster:?}, retained {} B, peak {} B",
-        start.elapsed(),
-        stats.live,
-        stats.peak
-    );
     // Includes strip generation, coverage, row commands, and both recording stages.
     assert!(stats.peak <= 70 * 1024 * 1024, "peak {} bytes", stats.peak);
     assert!(pixmap.data().iter().any(|pixel| pixel.a != 0));

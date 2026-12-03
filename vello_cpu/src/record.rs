@@ -60,7 +60,7 @@ impl PaintFillAttrs {
         }
     }
 
-    fn matches_solid(&self, other: &Self) -> bool {
+    pub(crate) fn matches_solid(&self, other: &Self) -> bool {
         matches!(self.paint, Paint::Solid(_))
             && self.mask.is_none()
             && other.mask.is_none()
@@ -114,7 +114,7 @@ impl FillRecorder {
         })
     }
 
-    fn shares_last_paint(&self, attrs: &PaintFillAttrs) -> bool {
+    pub(crate) fn shares_last_paint(&self, attrs: &PaintFillAttrs) -> bool {
         self.runs
             .last()
             .is_some_and(|run| run.attrs.matches_solid(attrs))
@@ -122,21 +122,26 @@ impl FillRecorder {
 
     pub(crate) fn reserve_draw(
         &mut self,
-        pending: usize,
         attrs: &PaintFillAttrs,
         budget: &PathBudget,
     ) -> Result<(), CapacityExceeded> {
-        self.graph.reserve_draws(pending + 1, budget)?;
-        // Pending worker results may each introduce a different paint or alpha owner.
-        if self.runs.capacity() - self.runs.len() <= pending
-            && (pending != 0 || !self.shares_last_paint(attrs))
-        {
-            budget.reserve(&mut self.runs, pending + 1)?;
-        }
-        Ok(())
+        let grow_run_table =
+            self.runs.len() == self.runs.capacity() && !self.shares_last_paint(attrs);
+        self.reserve_draws(1, usize::from(grow_run_table), budget)
     }
 
-    pub(crate) fn push_draw(&mut self, draw: RecordedFill, strips: &[Strip]) {
+    pub(crate) fn reserve_draws(
+        &mut self,
+        draws: usize,
+        runs: usize,
+        budget: &PathBudget,
+    ) -> Result<(), CapacityExceeded> {
+        self.graph.reserve_draws(draws, budget)?;
+        budget.reserve(&mut self.runs, runs)
+    }
+
+    /// Returns whether the draw started a new paint run.
+    pub(crate) fn push_draw(&mut self, draw: RecordedFill, strips: &[Strip]) -> bool {
         let first_draw = self.graph.draws.len() as u32;
         let shared = self.shares_last_paint(&draw.attrs);
         self.graph.push_draw_with(draw, strips, |draw| {
@@ -148,6 +153,7 @@ impl FillRecorder {
             }
             draw.strip_range
         });
+        !shared
     }
 }
 
@@ -191,20 +197,16 @@ mod tests {
             .unwrap();
 
         let no_growth = PathBudget::new(0);
-        recorder.reserve_draw(0, &same, &no_growth).unwrap();
+        recorder.reserve_draw(&same, &no_growth).unwrap();
         push(&mut recorder, same.clone());
         assert_eq!(recorder.runs.len(), count);
-        assert!(recorder.reserve_draw(0, &worker, &no_growth).is_err());
-        assert!(
-            recorder
-                .reserve_draw(1, &same, &PathBudget::new(0))
-                .is_err()
-        );
+        assert!(recorder.reserve_draw(&worker, &no_growth).is_err());
+        assert!(recorder.reserve_draws(2, 2, &PathBudget::new(0)).is_err());
 
         // One earlier worker result may start a run just before the prepared draw.
         // The meter also requires room for the old allocation during growth.
         let full = PathBudget::new((count + 2) * size_of::<PaintRun>());
-        recorder.reserve_draw(1, &same, &full).unwrap();
+        recorder.reserve_draws(2, 2, &full).unwrap();
         push(&mut recorder, worker);
         push(&mut recorder, same);
         assert_eq!(recorder.runs.len(), count + 2);

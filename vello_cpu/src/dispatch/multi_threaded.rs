@@ -64,6 +64,10 @@ pub(crate) struct MultiThreadedDispatcher {
     /// The cost of the current batch.
     batch_cost: f32,
     pending_draws: usize,
+    /// Upper bound until ordered results arrive: every worker draw may start a run,
+    /// while adjacent prepared draws have a known alpha owner and paint.
+    pending_paint_runs: usize,
+    last_pending_prepared: Option<PaintFillAttrs>,
     pending_layer_changes: usize,
     batch_needs_clip: bool,
     /// The sender used to dispatch new rendering tasks from the main thread.
@@ -161,6 +165,8 @@ impl MultiThreadedDispatcher {
             allocation_group: AllocationGroup::default(),
             batch_cost,
             pending_draws: 0,
+            pending_paint_runs: 0,
+            last_pending_prepared: None,
             pending_layer_changes: 0,
             batch_needs_clip: false,
             task_idx,
@@ -249,6 +255,17 @@ impl MultiThreadedDispatcher {
         });
     }
 
+    fn runs_with_prepared(&self, attrs: &PaintFillAttrs) -> usize {
+        let shared = if self.pending_draws == 0 {
+            self.recorder.shares_last_paint(attrs)
+        } else {
+            self.last_pending_prepared
+                .as_ref()
+                .is_some_and(|last| last.matches_solid(attrs))
+        };
+        self.pending_paint_runs + usize::from(!shared)
+    }
+
     fn register_task(&mut self, task: RenderTaskType) {
         self.flushed = false;
         if self.task_sender.is_none() {
@@ -257,10 +274,16 @@ impl MultiThreadedDispatcher {
 
         match &task {
             RenderTaskType::PushLayer { .. } | RenderTaskType::PopLayer => {
-                self.pending_layer_changes += 1
+                self.pending_layer_changes += 1;
             }
-            RenderTaskType::Prepared(_) => self.pending_draws += 1,
+            RenderTaskType::Prepared(draw) => {
+                self.pending_paint_runs = self.runs_with_prepared(&draw.attrs);
+                self.last_pending_prepared = draw.attrs.mask.is_none().then(|| draw.attrs.clone());
+                self.pending_draws += 1;
+            }
             _ => {
+                self.pending_paint_runs += 1;
+                self.last_pending_prepared = None;
                 self.pending_draws += 1;
                 self.batch_needs_clip = true;
             }
@@ -351,15 +374,17 @@ impl MultiThreadedDispatcher {
                     for cmd in task.allocation_group.recorded_commands.drain(0..num_tasks) {
                         match &cmd {
                             RecordedCommand::PushLayer { .. } | RecordedCommand::PopLayer => {
-                                self.pending_layer_changes -= 1
+                                self.pending_layer_changes -= 1;
                             }
                             _ => self.pending_draws -= 1,
                         }
                         match cmd {
                             RecordedCommand::Prepared(draw) => {
                                 let range = draw.strip_range.clone();
-                                self.recorder
+                                let new_run = self
+                                    .recorder
                                     .push_draw(draw, &self.strip_storage.strips[range]);
+                                self.pending_paint_runs -= usize::from(new_run);
                             }
                             RecordedCommand::RenderPath {
                                 strips: strip_range,
@@ -385,6 +410,7 @@ impl MultiThreadedDispatcher {
                                 };
 
                                 self.recorder.push_draw(draw, strips);
+                                self.pending_paint_runs -= 1;
                             }
                             RecordedCommand::PushLayer {
                                 thread_id,
@@ -423,6 +449,10 @@ impl MultiThreadedDispatcher {
                                 }
                             },
                         }
+                    }
+
+                    if self.pending_draws == 0 {
+                        self.last_pending_prepared = None;
                     }
 
                     // Put the allocation group back so it can be reused in future iterations!
@@ -557,8 +587,15 @@ impl Dispatcher for MultiThreadedDispatcher {
             self.flush();
         }
         let attrs = PaintFillAttrs::new(self.num_threads, paint, blend_mode, mask);
-        self.recorder
-            .reserve_draw(self.pending_draws, &attrs, budget)?;
+        if self.pending_draws == 0 {
+            self.recorder.reserve_draw(&attrs, budget)?;
+        } else {
+            self.recorder.reserve_draws(
+                self.pending_draws + 1,
+                self.runs_with_prepared(&attrs),
+                budget,
+            )?;
+        }
         if !self.flushed {
             let batch = &mut self.allocation_group;
             budget.reserve(&mut batch.render_tasks, 1)?;

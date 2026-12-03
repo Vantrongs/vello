@@ -611,6 +611,9 @@ impl CommandBucketer {
                 && !attrs.paint.may_have_transparency(encoded_paints);
 
         for strip_buf in draws {
+            if strip_buf.is_empty() {
+                continue;
+            }
             let draw_id = self.push_draw(attrs_idx);
             self.generate(
                 strip_buf,
@@ -992,12 +995,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_strip_ranges_allocate_no_draw_attributes() {
+        let mut bucketer = CommandBucketer::from_wh(4, 4);
+        bucketer.generate_fills(
+            core::iter::repeat_n(&[][..], 330_000),
+            0,
+            &fill_attrs(Paint::Solid(color(RED))),
+            &[],
+        );
+
+        assert_eq!(bucketer.draw_attrs.capacity(), 0);
+        let row = &bucketer.rows()[0];
+        assert!(row.render_cmds.is_empty() && row.depth_cmds.is_empty());
+    }
+
+    #[test]
     fn paint_run_keeps_draw_order_in_both_row_streams() {
         let end = DEPTH_BUCKET_WIDTH + Tile::WIDTH;
         let mut bucketer = CommandBucketer::from_wh(end, Tile::HEIGHT);
         let strips = [Strip::new(0, 0, 0, false), Strip::new(end, 0, 0, true)];
         let attrs = fill_attrs(Paint::Solid(color(RED)));
-        bucketer.generate_fills([&strips[..]; 2], 0, &attrs, &[]);
+        bucketer.generate_fills([&strips[..], &[], &strips[..]], 0, &attrs, &[]);
 
         let row = &bucketer.rows()[0];
         let [first, second] = row.depth_cmds.as_slice() else {
