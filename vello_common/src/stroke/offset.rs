@@ -140,7 +140,7 @@ impl CubicOffset {
         let p1xp0 = q.p1.to_vec2().cross(q.p0.to_vec2());
         let p2xp0 = q.p2.to_vec2().cross(q.p0.to_vec2());
         let p2xp1 = q.p2.to_vec2().cross(q.p1.to_vec2());
-        CubicOffset {
+        Self {
             c,
             q,
             d,
@@ -583,7 +583,6 @@ impl CubicOffset {
 }
 
 impl OffsetRec {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         t0: f64,
         t1: f64,
@@ -593,7 +592,7 @@ impl OffsetRec {
         cusp1: f64,
         depth: usize,
     ) -> Self {
-        OffsetRec {
+        Self {
             t0,
             t1,
             utan0,

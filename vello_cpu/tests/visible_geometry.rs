@@ -51,7 +51,7 @@ unsafe impl GlobalAlloc for Capped {
                     s.peak = s.peak.max(s.live);
                     s.largest = s.largest.max(layout.size());
                     s
-                }))
+                }));
             });
         }
         p
@@ -64,7 +64,7 @@ unsafe impl GlobalAlloc for Capped {
             stats.set(stats.get().map(|mut s| {
                 s.live -= layout.size() as isize;
                 s
-            }))
+            }));
         });
     }
 }
@@ -956,7 +956,7 @@ fn prepared_samples_intersect_before_selecting_sliver_points() {
         let mut visits = Vec::new();
         region
             .sample_row(y, [0, 1], tolerance, &mut Allow, |x, result| {
-                visits.push((x, result))
+                visits.push((x, result));
             })
             .unwrap();
         visits
@@ -1057,7 +1057,7 @@ fn refused_indexed_paint_does_not_allocate() {
             if image {
                 ctx.set_paint(vello_cpu::Image {
                     image: vello_cpu::ImageSource::Pixmap(std::sync::Arc::new(Pixmap::new(1, 1))),
-                    sampler: Default::default(),
+                    sampler: vello_cpu::peniko::ImageSampler::default(),
                 });
             } else {
                 let stops: Vec<_> = (0..32).map(|i| (i as f32 / 31., BLACK)).collect();

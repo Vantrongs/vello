@@ -48,11 +48,15 @@ impl EdgeCoverage {
         rows: EdgeRows,
         meter: &mut dyn EdgeBudget,
     ) -> Result<(), CapacityExceeded> {
-        assert_eq!(rows.first, self.first_row);
+        assert_eq!(
+            rows.first, self.first_row,
+            "intersected paths must start on the same row"
+        );
         assert!(
             self.paths
                 .first()
-                .is_none_or(|(_, r)| r.len() == rows.lines.len())
+                .is_none_or(|(_, r)| r.len() == rows.lines.len()),
+            "intersected paths must cover the same row window"
         );
         reserve(&mut self.paths, 1, meter)?;
         self.paths.push((rule, rows.lines));
@@ -438,7 +442,7 @@ impl EdgeCoverage {
             if !meter.admit(2 * lines * SUBSAMPLES as u64, 0) {
                 return Err(CapacityExceeded);
             }
-            let mut held = 0u16;
+            let mut held = 0_u16;
             for k in 0..SUBSAMPLES {
                 let p = subsample(x as f64, y as f64, k);
                 if self.holds(p) && !self.near(p, tolerance) {
@@ -487,10 +491,10 @@ impl EdgeCoverage {
         pixels: Rect,
         level: Level,
         meter: &mut dyn EdgeBudget,
-    ) -> Result<EdgeCoverage, CapacityExceeded> {
+    ) -> Result<Self, CapacityExceeded> {
         let window = pixels.inflate(MARGIN, MARGIN);
         let mut canvas = CanvasLines::new(level, window);
-        let mut paths = EdgeCoverage::new(pixels.y0 as i64);
+        let mut paths = Self::new(pixels.y0 as i64);
         for paint in paints {
             let mut rows = EdgeRows::new(pixels, window.x1, meter)?;
             let rule = match paint {

@@ -72,7 +72,7 @@ pub fn dash_work(pattern: &[f64], elements: &[PathEl], to_device: Affine, view: 
         match *el {
             PathEl::QuadTo(p, _) => bounds = bounds.union_pt(to_device * p),
             PathEl::CurveTo(p, q, _) => {
-                bounds = bounds.union_pt(to_device * p).union_pt(to_device * q)
+                bounds = bounds.union_pt(to_device * p).union_pt(to_device * q);
             }
             _ => {}
         }

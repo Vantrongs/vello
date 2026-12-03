@@ -839,7 +839,7 @@ fn wide_dashed_stroke_budget_boundary() {
         }
         accepted
     };
-    let (mut lo, mut hi) = (0usize, 1 << 20);
+    let (mut lo, mut hi) = (0_usize, 1 << 20);
     assert!(!run(lo) && run(hi));
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -855,7 +855,7 @@ fn wide_dashed_stroke_budget_boundary() {
 
 #[test]
 fn generated_curves_fit_the_element_line_bound() {
-    use vello_common::kurbo::{PathEl, Point, Rect};
+    use vello_common::kurbo::{PathEl, Point};
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = move || {
         seed ^= seed << 13;
@@ -887,8 +887,8 @@ fn generated_curves_fit_the_element_line_bound() {
 
     for size in [10.0, 1e3, 1e4, 65536.0, 131_072.0, 1e6, 1e9, 1e20] {
         for [p0, p1, p2, p3] in curves(size, 400) {
-            for width in [100.0, 4096.0, 65535.0] {
-                let window = Rect::new(0.0, 0.0, width, width);
+            for width in [100, 4096, u16::MAX] {
+                let window = RectU16::new(0, 0, width, width);
                 for el in [PathEl::CurveTo(p1, p2, p3), PathEl::QuadTo(p1, p2)] {
                     let mut lines = Vec::new();
                     fill(
@@ -897,7 +897,7 @@ fn generated_curves_fit_the_element_line_bound() {
                         Affine::IDENTITY,
                         &mut lines,
                         &mut FlattenCtx::default(),
-                        RectU16::new(0, 0, window.x1 as u16, window.y1 as u16),
+                        window,
                     );
                     assert!(lines.len() <= 4096, "{p0:?} {el:?}: {}", lines.len());
                 }
