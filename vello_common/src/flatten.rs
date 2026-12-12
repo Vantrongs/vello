@@ -206,7 +206,7 @@ pub fn fill_impl<S: Simd>(
     flatten_ctx: &mut FlattenCtx,
     cull_bbox: RectU16,
 ) {
-    fill_path::<_, true>(
+    fill_path(
         simd,
         path,
         affine,
@@ -218,7 +218,7 @@ pub fn fill_impl<S: Simd>(
 }
 
 #[inline(always)]
-pub(crate) fn fill_path<S: Simd, const CLIP: bool>(
+pub(crate) fn fill_path<S: Simd>(
     simd: S,
     path: impl IntoIterator<Item = PathEl>,
     affine: Affine,
@@ -226,26 +226,18 @@ pub(crate) fn fill_path<S: Simd, const CLIP: bool>(
     flatten_ctx: &mut FlattenCtx,
     cull_bbox: RectU16,
     meter: Meter<'_>,
-) -> bool {
+) {
     line_buf.clear();
     let mut lb = FlattenerCallback::new(line_buf, meter, cull_bbox);
-    let replay = crate::flatten_simd::flatten::<_, CLIP>(
+    let _ = crate::flatten_simd::flatten::<_, true>(
         simd,
         path,
         affine,
         &mut lb,
         flatten_ctx,
         cull_bbox,
-    )
-    .is_break();
-
-    // A path that contains NaN is ill-defined, so ignore it.
-    if !replay && lb.is_nan {
-        warn!("A path contains NaN, ignoring it.");
-
-        line_buf.clear();
-    }
-    replay
+    );
+    lb.finish();
 }
 
 /// Flatten a stroked Bézier path into line segments.
@@ -312,12 +304,26 @@ pub(crate) fn stroke_metered(
     // transform (rotated transforms included).
     let tolerance = TOL / scale.max(1.);
 
-    // Kurbo's stroker does a bounded amount of work per segment (offset curves
-    // subdivide at most `MAX_DEPTH` 8 times, kurbo 0.13.1 `offset.rs`) and `fill`
-    // flattens its outline in device space, splitting huge curves itself: an undashed
-    // stroke needs no splitting here.
+    line_buf.clear();
+    let mut lb = FlattenerCallback::new(line_buf, meter, cull_bbox);
+    let fill = |outline: &kurbo::BezPath, lb: &mut FlattenerCallback<'_>| {
+        // Only the full flattener needs SIMD. Replay just this outline, reusing
+        // any capacity reserved for its prefix. Indexed edges always need clipping.
+        let start = lb.line_buf.len();
+        if matches!(meter, Meter::Indexed(_))
+            || dispatch!(Level::baseline(), simd => crate::flatten_simd::flatten::<_, false>(
+                simd, outline.iter(), affine, lb, flatten_ctx, cull_bbox,
+            ))
+            .is_break()
+        {
+            lb.line_buf.truncate(start);
+            let _ = dispatch!(level, simd => crate::flatten_simd::flatten::<_, true>(
+                simd, outline.iter(), affine, lb, flatten_ctx, cull_bbox,
+            ));
+        }
+    };
     if style.dash_pattern.is_empty() {
-        expand_stroke(path, style, tolerance, stroke_ctx);
+        stroke_subpaths(path, style, tolerance, stroke_ctx, &mut lb, fill);
     } else {
         let path = SplitHuge::new(path, cull, true);
         let dashed = crate::dash::dash(
@@ -337,39 +343,45 @@ pub(crate) fn stroke_metered(
             end_cap: style.end_cap,
             dash_offset: 0.0,
         };
-        expand_stroke(dashed, &solid, tolerance, stroke_ctx);
+        stroke_subpaths(dashed, &solid, tolerance, stroke_ctx, &mut lb, fill);
     }
-    fill_outline(
-        level,
-        stroke_ctx.output().elements(),
-        affine,
-        line_buf,
-        flatten_ctx,
-        cull_bbox,
-        meter,
-    );
+    lb.finish();
 }
 
-fn fill_outline(
-    level: Level,
-    outline: &[PathEl],
-    affine: Affine,
-    line_buf: &mut Vec<Line>,
-    flatten_ctx: &mut FlattenCtx,
-    cull_bbox: RectU16,
-    meter: Meter<'_>,
+// Kurbo finishes each outline at MoveTo. Keep joins and closing edges together,
+// but flatten each independent outline before requesting the next one.
+fn stroke_subpaths(
+    path: impl IntoIterator<Item = PathEl>,
+    style: &Stroke,
+    tolerance: f64,
+    stroke_ctx: &mut StrokeCtx,
+    lb: &mut FlattenerCallback<'_>,
+    mut fill: impl FnMut(&kurbo::BezPath, &mut FlattenerCallback<'_>),
 ) {
-    // Only the full flattener uses SIMD. Metered outlines must charge once.
-    if !matches!(meter, Meter::Indexed(_))
-        && !dispatch!(Level::baseline(), simd => fill_path::<_, false>(
-            simd, outline.iter().copied(), affine, line_buf, flatten_ctx, cull_bbox, meter,
-        ))
+    let mut path = path.into_iter().peekable();
+    while !lb.meter.failed()
+        && !lb.is_nan
+        && let Some(first) = path.next()
     {
-        return;
+        // Kurbo buffers both sides until the subpath ends. Reserve one line per
+        // input segment as it grows, even if clipping later removes those edges.
+        let mut segments =
+            core::iter::from_fn(|| path.next_if(|el| !matches!(el, PathEl::MoveTo(_))))
+                .enumerate()
+                .map_while(|(i, el)| lb.meter.room(lb.line_buf, i + 1).then_some(el));
+        let Some(second) = segments.next() else {
+            continue;
+        };
+        expand_stroke(
+            [first, second].into_iter().chain(segments),
+            style,
+            tolerance,
+            stroke_ctx,
+        );
+        if !lb.meter.failed() {
+            fill(stroke_ctx.output(), lb);
+        }
     }
-    dispatch!(level, simd => fill_path::<_, true>(
-        simd, outline.iter().copied(), affine, line_buf, flatten_ctx, cull_bbox, meter,
-    ));
 }
 
 /// Strokes at most this wide in device pixels skip stroke expansion and are outlined
@@ -455,6 +467,15 @@ impl<'a> FlattenerCallback<'a> {
             rect: fill_cull_rect(bbox),
             p0: kurbo::Point::ZERO,
             is_nan: false,
+        }
+    }
+
+    fn finish(self) {
+        if self.is_nan {
+            warn!("A path contains NaN, ignoring it.");
+        }
+        if self.is_nan || self.meter.failed() {
+            self.line_buf.clear();
         }
     }
 }

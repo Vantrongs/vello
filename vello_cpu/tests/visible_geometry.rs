@@ -88,6 +88,10 @@ fn draw(paint: impl FnOnce(&mut RenderContext)) -> Vec<u8> {
     let mut ctx = RenderContext::new(SIZE, SIZE);
     ctx.set_paint(BLACK);
     paint(&mut ctx);
+    alphas(&mut ctx)
+}
+
+fn alphas(ctx: &mut RenderContext) -> Vec<u8> {
     ctx.flush();
     let mut pixmap = Pixmap::new(SIZE, SIZE);
     ctx.render(&mut pixmap, &mut Resources::new());
@@ -927,6 +931,127 @@ fn leading_butt_gap_survives_a_long_period() {
     });
     assert_eq!(pixels[4 * 100 + 3], 0);
     assert_eq!(pixels[4 * 100 + 6], 255);
+}
+
+#[test]
+fn wide_subpaths_match_single_shot_kurbo() {
+    use vello_cpu::kurbo::{self, Cap, Join, Stroke, StrokeOpts};
+
+    let mut path = BezPath::new();
+    path.move_to((8., 10.));
+    path.line_to((90., 80.));
+    path.line_to((8., 80.));
+    path.line_to((90., 10.));
+    path.close_path();
+    path.move_to((8., 10.));
+    path.line_to((90., 80.));
+    path.curve_to((45., 98.), (20., 91.), (55., 30.));
+    let solid = Stroke::new(4.)
+        .with_caps(Cap::Square)
+        .with_join(Join::Miter);
+    for invalid in [false, true] {
+        if invalid {
+            path.move_to((3., 90.));
+            path.line_to((f64::NAN, 90.));
+            path.move_to((8., 95.));
+            path.line_to((85., 95.));
+        }
+        for style in [solid.clone(), solid.clone().with_dashes(1., [9., 3.])] {
+            let outline = kurbo::stroke(&path, &style, &StrokeOpts::default(), 0.25);
+            let expected = render(&outline, Fill::NonZero, Affine::IDENTITY);
+            let actual = draw(|ctx| {
+                ctx.set_stroke(style);
+                ctx.stroke_path(&path);
+            });
+            assert_eq!(expected.iter().all(|&a| a == 0), invalid);
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn dense_wide_dashes_stop_at_capacity_and_retry() {
+    use vello_cpu::kurbo::{Cap, Stroke};
+    use vello_cpu::{RenderSettings, StrokeError, path_budget::PathBudget};
+
+    let mut path = BezPath::new();
+    for row in 0..8 {
+        let y = f64::from(12 + 10 * row);
+        path.move_to((2., y));
+        path.line_to((98., y));
+    }
+    let style = Stroke::new(2.)
+        .with_caps(Cap::Butt)
+        .with_dashes(0., [0.03125, 0.03125]);
+    let prior = |ctx: &mut RenderContext| ctx.fill_rect(&Rect::new(0., 0., 8., 8.));
+    let expected = draw(|ctx| {
+        prior(ctx);
+        ctx.set_stroke(style.clone());
+        ctx.stroke_path(&path);
+    });
+    let before = draw(prior);
+    assert_ne!(before, expected);
+    let check = |num_threads| {
+        let mut ctx = RenderContext::new_with(
+            SIZE,
+            SIZE,
+            RenderSettings {
+                num_threads,
+                ..Default::default()
+            },
+        );
+        ctx.set_paint(BLACK);
+        prior(&mut ctx);
+        ctx.set_stroke(style.clone());
+        let (result, stats) = measure(|| ctx.try_stroke_path(&path, &PathBudget::new(64 * 1024)));
+        eprintln!(
+            "dense dashes, {num_threads} threads: peak {} bytes",
+            stats.peak
+        );
+        assert!(matches!(result, Err(StrokeError::Capacity(_))));
+        assert!(stats.peak < 128 * 1024, "peak {} bytes", stats.peak);
+        assert_eq!(alphas(&mut ctx), before);
+        ctx.try_stroke_path(&path, &PathBudget::new(16 << 20))
+            .unwrap();
+        assert_eq!(alphas(&mut ctx), expected);
+    };
+    check(0);
+    #[cfg(feature = "multithreading")]
+    check(2);
+}
+
+#[test]
+fn long_wide_subpath_checks_capacity_before_expansion() {
+    use vello_cpu::{
+        Level,
+        kurbo::Stroke,
+        path_budget::PathBudget,
+        strip_generator::{PathStyle, StripGenerator},
+    };
+
+    for y in [1000., 10.] {
+        let mut path = BezPath::new();
+        path.move_to((1., y));
+        for i in 1..=100_000 {
+            path.line_to((1. + f64::from(i) / 1024., y));
+        }
+        let style = Stroke::new(2.);
+        for (bytes, max_peak) in [(0, 0), (4096, 128 * 1024)] {
+            let mut generator = StripGenerator::new(SIZE, SIZE, Level::baseline());
+            let (result, stats) = measure(|| {
+                generator.prepare_path(
+                    &path,
+                    PathStyle::Stroke(&style),
+                    Affine::IDENTITY,
+                    None,
+                    &PathBudget::new(bytes),
+                )
+            });
+            eprintln!("polyline y={y}, budget={bytes}: peak {} bytes", stats.peak);
+            assert!(result.is_err());
+            assert!(stats.peak <= max_peak, "peak {} bytes", stats.peak);
+        }
+    }
 }
 
 #[test]
