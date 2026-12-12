@@ -329,19 +329,12 @@ impl<T: Iterator<Item = (PathEl, bool)>> DashIterator<'_, T> {
     fn set_segment(&mut self, seg: PathSeg, skip: bool) {
         self.hidden = skip;
         if skip {
-            // Relative accuracy: kurbo's absolute 1e-6 on a huge segment recurses to
-            // its depth limit for nothing.
-            let extent = control_length(&seg);
-            // Kurbo's curve arclength uses products of squared coordinates.
-            let len = if extent > 1e70 && extent.is_finite() && !matches!(seg, PathSeg::Line(_)) {
-                let normalized = Affine::scale(extent.recip()) * seg;
-                normalized.arclen(1e-9) * extent
-            } else {
-                arc_length(&seg, DASH_ACCURACY.max(1e-9 * extent))
-            };
+            let len = hidden_length(seg);
             self.hidden_crossed = len > self.dash_remaining;
-            self.seg_remaining = self.less_whole_periods(len);
-            if let PathSeg::Line(line) = seg {
+            self.seg_remaining = len;
+            if let PathSeg::Line(line) = seg
+                && len.is_finite()
+            {
                 let axis = if line.p0.x == line.p1.x {
                     Some((line.p0.y, line.p1.y))
                 } else if line.p0.y == line.p1.y {
@@ -375,25 +368,8 @@ impl<T: Iterator<Item = (PathEl, bool)>> DashIterator<'_, T> {
         };
         // If even the largest transition rounds away, a full period cannot
         // advance the remaining length. Consume its phase in one step.
-        if all_tiny || len - self.max_entry == len {
-            self.dense = Some(Solid::Start);
-            self.seg_remaining = self.less_whole_periods(len);
-        } else {
-            self.dense = None;
-            self.seg_remaining = len;
-        }
-    }
-
-    /// `len` less as many whole periods as leave it longer than the current dash, so
-    /// walking it gives the dash state walking `len` would.
-    fn less_whole_periods(&self, len: f64) -> f64 {
-        let (dash, period) = (self.dash_remaining, self.period);
-        if len - dash <= period {
-            return len;
-        }
-        // `len - dash` would round away the small remainder of a huge length: reduce
-        // `len` first, exactly (`%` is exact), then subtract.
-        dash + (len % period - dash).rem_euclid(period)
+        self.dense = (all_tiny || len - self.max_entry == len).then_some(Solid::Start);
+        self.seg_remaining = len;
     }
 
     /// An upper bound on the device length of `seg`: its control polygon's.
@@ -404,11 +380,23 @@ impl<T: Iterator<Item = (PathEl, bool)>> DashIterator<'_, T> {
     fn advance_phase(&mut self) {
         if self.seg_remaining > self.dash_remaining {
             let end = self.dashes[self.dash_ix].end;
-            let advance = (self.seg_remaining - self.dash_remaining) % self.period;
+            // Subtracting the dash first would lose it on very long segments.
+            let remaining = self.seg_remaining - self.dash_remaining;
+            let advance = if remaining <= self.period {
+                remaining % self.period
+            } else {
+                let remainder = if self.seg_remaining.is_infinite() {
+                    overflowing_remainder(self.current_seg, self.period)
+                } else {
+                    self.seg_remaining % self.period
+                };
+                (remainder - self.dash_remaining).rem_euclid(self.period)
+            };
             let phase = if advance > self.period - end {
                 advance - (self.period - end)
             } else {
-                end + advance
+                // The subtraction in the comparison can round up by an ulp.
+                (end + advance).min(self.period)
             };
             self.dash_ix = self.dashes.partition_point(|e| e.end < phase);
             let entry = self.dashes[self.dash_ix];
@@ -453,13 +441,16 @@ impl<T: Iterator<Item = (PathEl, bool)>> DashIterator<'_, T> {
         // Long artificial tangents would also give the downstream stroke
         // expander the length of the hidden segment rather than of the dash.
         let tangent = |origin: Point, control: Point, length: f64| {
-            let v = control - origin;
-            let norm = v.x.hypot(v.y);
+            let mut v = control - origin;
+            let mut norm = v.x.hypot(v.y);
             if norm <= length {
-                control
-            } else {
-                origin + crate::kurbo::Vec2::new(v.x / norm, v.y / norm) * length
+                return control;
             }
+            if norm.is_infinite() {
+                v = control.to_vec2() * 0.25 - origin.to_vec2() * 0.25;
+                norm = v.x.hypot(v.y);
+            }
+            origin + crate::kurbo::Vec2::new(v.x / norm, v.y / norm) * length
         };
         let tail = if self.is_active {
             self.hidden_tail = Some(end);
@@ -587,6 +578,36 @@ impl<T: Iterator<Item = (PathEl, bool)>> DashIterator<'_, T> {
         self.is_active = self.init_is_active;
         self.needs_moveto = true;
     }
+}
+
+// Absolute accuracy alone would drive huge curves to Kurbo's recursion limit.
+fn hidden_length(seg: PathSeg) -> f64 {
+    let extent = control_length(&seg);
+    if matches!(seg, PathSeg::Line(_)) {
+        return extent;
+    }
+    // Kurbo's curve arclength uses products of squared coordinates.
+    if extent > 1e70 {
+        let scale = extent.min(f64::MAX);
+        let normalized = Affine::scale(scale.recip()) * seg;
+        normalized.arclen(1e-9) * scale
+    } else {
+        seg.arclen(DASH_ACCURACY.max(1e-9 * extent))
+    }
+}
+
+fn overflowing_remainder(seg: PathSeg, period: f64) -> f64 {
+    // Even three diagonals across the entire f64 range fit at 1/16 scale.
+    // Restore the length modulo the period without overflowing a doubling.
+    let mut r = hidden_length(Affine::scale(1. / 16.) * seg) % period;
+    for _ in 0..4 {
+        r = if r >= period - r {
+            r - (period - r)
+        } else {
+            r + r
+        };
+    }
+    r
 }
 
 /// The length of the control polygon of `seg`, at least its arc length.
@@ -962,6 +983,26 @@ mod tests {
     /// elements (a move and a line per dash).
     fn dash_elements(len: f64, period: f64) -> usize {
         (2.0 * len / period) as usize + 2
+    }
+
+    #[test]
+    fn overflowing_hidden_length_preserves_phase_and_tangents() {
+        let path = [
+            (PathEl::MoveTo(Point::new(-f64::MAX, -10.)), false),
+            (PathEl::LineTo(Point::new(f64::MAX, -10.)), true),
+        ];
+        let mut dashed = dash(
+            path.into_iter(),
+            0.,
+            &[7., 3.],
+            Affine::IDENTITY,
+            true,
+            Meter::default(),
+        );
+        let points: Vec<_> = dashed.by_ref().collect();
+        // Each half has remainder 8 modulo 10, leaving one unit of the painted dash.
+        assert_eq!(dashed.dash_remaining, 1.);
+        assert!(points.iter().all(|el| el.end_point().unwrap().is_finite()));
     }
 
     #[test]

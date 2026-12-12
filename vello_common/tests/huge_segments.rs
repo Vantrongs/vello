@@ -222,6 +222,21 @@ fn thin_quad() {
 }
 
 #[test]
+fn compressed_dash_ending_at_the_period_boundary() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 10.0));
+    path.line_to((1.1, 10.0));
+    let style = Stroke::new(2.0).with_dashes(0.6, [0.1, 0.5, 0.1, 1.0]);
+    let lines = run(
+        "compressed dash",
+        &path,
+        &Draw::Stroke(style),
+        Affine::scale_non_uniform(0.01, 1.0),
+    );
+    assert!(reaches_view(&lines));
+}
+
+#[test]
 fn dashed_thin_collinear() {
     check(
         "dashed thin collinear",
