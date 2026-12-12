@@ -7,7 +7,7 @@ mod hairline;
 use hairline::hairline;
 
 use crate::cull::{Cull, SplitHuge};
-use crate::flatten_simd::{Callback, LinePathEl};
+use crate::flatten_simd::{Callback, LinePathEl, fill_cull_rect};
 use crate::geometry::RectU16;
 #[cfg(not(feature = "std"))]
 use crate::kurbo::common::FloatFuncs as _;
@@ -422,12 +422,8 @@ const HAIRLINE_MAX_WIDTH: f64 = 1.0;
 /// pieces, so its margin only has to cover caps.
 fn stroke_cull_rect(cull_bbox: RectU16, style: &Stroke, scale: f64) -> [f64; 4] {
     let reach = stroke_reach(style, scale, style.dash_pattern.is_empty());
-    [
-        f64::from(cull_bbox.x0) - reach,
-        f64::from(cull_bbox.y0) - reach,
-        f64::from(cull_bbox.x1) + reach,
-        f64::from(cull_bbox.y1) + reach,
-    ]
+    let [left, top, right, bottom] = fill_cull_rect(cull_bbox);
+    [left - reach, top - reach, right + reach, bottom + reach]
 }
 
 pub(crate) fn stroke_reach(style: &Stroke, scale: f64, include_joins: bool) -> f64 {
@@ -498,12 +494,7 @@ impl<'a> FlattenerCallback<'a> {
         Self {
             line_buf,
             meter,
-            rect: [
-                bbox.x0.into(),
-                bbox.y0.into(),
-                bbox.x1.into(),
-                bbox.y1.into(),
-            ],
+            rect: fill_cull_rect(bbox),
             p0: kurbo::Point::ZERO,
             is_nan: false,
         }
@@ -566,6 +557,58 @@ mod tests {
             }
         }
         assert!(visible && curves > 0);
+    }
+
+    #[test]
+    fn unaligned_clip_keeps_the_first_strip_row() {
+        use crate::clip::PathDataRef;
+        use crate::path_budget::PathBudget;
+        use crate::strip_generator::{PathStyle, StripGenerator};
+
+        let bbox = RectU16::new(10, 11, 50, 50);
+        let style = Stroke::new(1.0);
+        let mut generator = StripGenerator::new(50, 50, Level::baseline());
+        let clip = PathDataRef {
+            strips: &[],
+            alphas: &[],
+            bbox,
+            opaque_bbox: None,
+        };
+        for y in [11.25, 11.5] {
+            let path = [
+                PathEl::MoveTo((12.0, y).into()),
+                PathEl::LineTo((40.0, y).into()),
+            ];
+            let mut lines = Vec::new();
+            stroke(
+                Level::baseline(),
+                path,
+                &style,
+                Affine::IDENTITY,
+                &mut lines,
+                &mut FlattenCtx::default(),
+                &mut StrokeCtx::default(),
+                bbox,
+            );
+            let has_top =
+                |lines: &[Line], top| lines.iter().any(|l| l.p0.y == top && l.p1.y == top);
+            assert!(has_top(&lines, y as f32 - 0.5), "{y}: {lines:?}");
+            let wide = Stroke::new(2.);
+            let prepared = generator
+                .prepare_path(
+                    path,
+                    PathStyle::Stroke(&wide),
+                    Affine::IDENTITY,
+                    Some(clip),
+                    &PathBudget::new(65536),
+                )
+                .unwrap();
+            assert!(
+                has_top(prepared.edges(), y as f32 - 1.),
+                "{y}: {:?}",
+                prepared.edges()
+            );
+        }
     }
 
     #[test]

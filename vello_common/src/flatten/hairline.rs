@@ -61,12 +61,7 @@ pub(super) fn hairline(
         miter_limit: style.miter_limit,
         start_ext: cap_extension(style.start_cap, style.width),
         end_ext: cap_extension(style.end_cap, style.width),
-        cull: (
-            f64::from(cull_bbox.x0),
-            f64::from(cull_bbox.y0),
-            f64::from(cull_bbox.x1),
-            f64::from(cull_bbox.y1),
-        ),
+        cull: crate::flatten_simd::fill_cull_rect(cull_bbox),
         start: kurbo::Point::ZERO,
         last: kurbo::Point::ZERO,
         first: None,
@@ -129,7 +124,7 @@ struct HairlineSink<'a> {
     start_ext: f64,
     end_ext: f64,
     /// Left, top, right, bottom in device pixels.
-    cull: (f64, f64, f64, f64),
+    cull: [f64; 4],
     start: kurbo::Point,
     last: kurbo::Point,
     /// The subpath's first and latest segment.
@@ -308,7 +303,7 @@ impl HairlineSink<'_> {
         let start = self.line_buf.len();
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut prev = self.affine * pts[pts.len() - 1];
-        let (left, top, right, bottom) = self.cull;
+        let [left, top, right, bottom] = self.cull;
         for p in pts {
             let d = self.affine * *p;
             self.is_nan |= d.x.is_nan() || d.y.is_nan();
@@ -316,13 +311,7 @@ impl HairlineSink<'_> {
             y0 = y0.min(d.y);
             x1 = x1.max(d.x);
             y1 = y1.max(d.y);
-            emit_edge(
-                self.line_buf,
-                self.meter,
-                [left, top, right, bottom],
-                prev,
-                d,
-            );
+            emit_edge(self.line_buf, self.meter, self.cull, prev, d);
             prev = d;
         }
         if x1 < left || y1 < top || x0 > right || y0 > bottom {

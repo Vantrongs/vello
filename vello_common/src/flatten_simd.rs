@@ -426,7 +426,7 @@ fn emit_cubic<S: Simd>(
 
 /// Left, top, right and bottom of the device area a fill's curves are culled against
 /// (see `flatten`): `cull_bbox` with its top aligned to the strip row.
-fn fill_cull_rect(cull_bbox: RectU16) -> [f64; 4] {
+pub(crate) fn fill_cull_rect(cull_bbox: RectU16) -> [f64; 4] {
     [
         cull_bbox.x0 as f64,
         ((cull_bbox.y0 / Tile::HEIGHT) * Tile::HEIGHT) as f64,
