@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 /// Allowance for Vello vector growth while preparing edges and submitting strips.
+/// Kurbo's internal stroke expansion buffers are outside this allowance.
 /// Reused storage is free. A growth must also fit while its old allocation is live.
 #[derive(Debug)]
 pub struct PathBudget {

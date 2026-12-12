@@ -93,7 +93,6 @@ pub mod reset;
 pub mod simd;
 pub mod strip;
 pub mod strip_generator;
-mod stroke;
 pub mod target;
 pub mod tile;
 pub mod transforms;

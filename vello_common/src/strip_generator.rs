@@ -7,11 +7,10 @@ use crate::clip::{ClipRef, ClipShape, PathDataRef, intersect};
 use crate::fearless_simd::Level;
 use crate::flatten::{FlattenCtx, Line};
 use crate::geometry::RectU16;
-use crate::kurbo::{Affine, PathEl, Rect, Stroke};
+use crate::kurbo::{Affine, PathEl, Rect, Stroke, StrokeCtx};
 use crate::path_budget::{CapacityExceeded, Meter, PathBudget};
 use crate::peniko::Fill;
 use crate::strip::Strip;
-use crate::stroke::StrokeBuffers;
 use crate::tile::Tiles;
 use crate::util::strip_bbox;
 use crate::{flatten, rect, strip};
@@ -84,7 +83,7 @@ pub struct StripGenerator {
     pub(crate) level: Level,
     line_buf: Vec<Line>,
     flatten_ctx: FlattenCtx,
-    stroke_ctx: StrokeBuffers,
+    stroke_ctx: StrokeCtx,
     temp_storage: StripStorage,
     tiles: Tiles,
     width: u16,
@@ -206,7 +205,7 @@ impl StripGenerator {
             line_buf: Vec::new(),
             tiles: Tiles::new(level, width, 0),
             flatten_ctx: FlattenCtx::default(),
-            stroke_ctx: StrokeBuffers::default(),
+            stroke_ctx: StrokeCtx::default(),
             temp_storage: StripStorage::default(),
             width,
             height,
@@ -232,8 +231,7 @@ impl StripGenerator {
             .unwrap_or(RectU16::new(0, 0, self.width, self.height))
     }
 
-    /// Prepare directed edges once. The budget covers additional Vello-owned buffer
-    /// capacity, including stroke expansion.
+    /// Prepare directed edges once, charging Vello's buffers to the supplied [`PathBudget`].
     pub fn prepare_path<'g, 'c>(
         &'g mut self,
         path: impl IntoIterator<Item = PathEl>,
@@ -278,7 +276,7 @@ impl StripGenerator {
                     transform,
                     &mut self.line_buf,
                     &mut self.flatten_ctx,
-                    flatten::StrokeExpansion::Vello(&mut self.stroke_ctx),
+                    &mut self.stroke_ctx,
                     bbox,
                     meter,
                 );

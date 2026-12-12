@@ -280,36 +280,10 @@ pub fn stroke(
         affine,
         line_buf,
         flatten_ctx,
-        StrokeExpansion::Kurbo(stroke_ctx),
+        stroke_ctx,
         cull_bbox,
         Meter::default(),
     );
-}
-
-pub(crate) enum StrokeExpansion<'a> {
-    Kurbo(&'a mut StrokeCtx),
-    Vello(&'a mut crate::stroke::StrokeBuffers),
-}
-
-impl StrokeExpansion<'_> {
-    fn expand(
-        &mut self,
-        path: impl IntoIterator<Item = PathEl>,
-        style: &Stroke,
-        tolerance: f64,
-        meter: Meter<'_>,
-    ) {
-        match self {
-            Self::Kurbo(ctx) => expand_stroke(path, style, tolerance, ctx),
-            Self::Vello(ctx) => ctx.expand(path, style, tolerance, meter),
-        }
-    }
-    fn output(&self) -> &[PathEl] {
-        match self {
-            Self::Kurbo(ctx) => ctx.output().elements(),
-            Self::Vello(ctx) => ctx.output(),
-        }
-    }
 }
 
 pub(crate) fn stroke_metered(
@@ -319,7 +293,7 @@ pub(crate) fn stroke_metered(
     affine: Affine,
     line_buf: &mut Vec<Line>,
     flatten_ctx: &mut FlattenCtx,
-    mut stroke_ctx: StrokeExpansion<'_>,
+    stroke_ctx: &mut StrokeCtx,
     cull_bbox: RectU16,
     meter: Meter<'_>,
 ) {
@@ -355,7 +329,7 @@ pub(crate) fn stroke_metered(
     // flattens its outline in device space, splitting huge curves itself: an undashed
     // stroke needs no splitting here.
     if style.dash_pattern.is_empty() {
-        stroke_ctx.expand(path, style, tolerance, meter);
+        expand_stroke(path, style, tolerance, stroke_ctx);
     } else {
         let path = SplitHuge::new(path, cull, true);
         let dashed = crate::dash::dash(
@@ -375,11 +349,11 @@ pub(crate) fn stroke_metered(
             end_cap: style.end_cap,
             dash_offset: 0.0,
         };
-        stroke_ctx.expand(dashed, &solid, tolerance, meter);
+        expand_stroke(dashed, &solid, tolerance, stroke_ctx);
     }
     fill_outline(
         level,
-        stroke_ctx.output(),
+        stroke_ctx.output().elements(),
         affine,
         line_buf,
         flatten_ctx,

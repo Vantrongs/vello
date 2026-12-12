@@ -309,7 +309,8 @@ impl RenderContext {
         });
     }
 
-    /// Synchronously prepare and record an unfiltered stroke within the capacity allowance.
+    /// Synchronously prepare and record an unfiltered stroke, metering Vello's buffers.
+    /// The allowance excludes Kurbo's internal stroke expansion buffers.
     /// An active filter requires a layer and cannot be drawn through this entry point.
     pub fn try_stroke_path(
         &mut self,
