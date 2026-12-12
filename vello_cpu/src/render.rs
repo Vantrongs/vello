@@ -1299,6 +1299,12 @@ mod tests {
                         ..Default::default()
                     };
                     let mut ctx = RenderContext::new_with(16, 16, settings);
+                    ctx.set_paint(RED);
+                    ctx.fill_rect(&Rect::new(0., 0., 16., 16.));
+                    ctx.flush();
+                    let mut pixmap = Pixmap::new(16, 16);
+                    ctx.render(&mut pixmap, &mut Resources::new());
+                    assert_eq!(pixmap.sample(8, 8), red_pixel());
                     ctx.reset_with(ResetOptions {
                         size: None,
                         shrink: true,

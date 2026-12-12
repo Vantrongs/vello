@@ -21,8 +21,8 @@ use core::fmt::{Debug, Formatter};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Barrier, Mutex};
 use thread_local::ThreadLocal;
 use vello_common::clip::{ClipContext, ClipShape};
 use vello_common::encode::EncodedPaint;
@@ -118,16 +118,25 @@ pub(crate) struct MultiThreadedDispatcher {
     layer_depth: usize,
 }
 
-// A caller in another Rayon pool can hold locks needed by its queued jobs.
-// Waiting on an OS barrier keeps that caller from executing those jobs here.
-fn on_each_worker(pool: &ThreadPool, work: impl Fn(usize) + Send + Sync + 'static) {
-    let barrier = Arc::new(Barrier::new(pool.current_num_threads() + 1));
-    let finished = barrier.clone();
-    pool.spawn_broadcast(move |ctx| {
-        work(ctx.index());
-        finished.wait();
+// Both install and broadcast can run queued jobs from the caller's Rayon pool
+// while waiting. Those jobs may need a lock the caller holds. A scoped thread
+// lets us borrow the render target and block the caller on an OS join instead.
+fn without_work_stealing(work: impl FnOnce() + Send) {
+    if rayon::current_thread_index().is_some() {
+        std::thread::scope(|scope| {
+            if let Err(panic) = scope.spawn(work).join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    } else {
+        work();
+    }
+}
+
+fn on_each_worker(pool: &ThreadPool, work: impl Fn(usize) + Sync) {
+    without_work_stealing(|| {
+        pool.broadcast(|ctx| work(ctx.index()));
     });
-    barrier.wait();
 }
 
 impl MultiThreadedDispatcher {
@@ -149,9 +158,8 @@ impl MultiThreadedDispatcher {
         let alpha_storage = MaybePresent::new(vec![vec![]; usize::from(num_threads)]);
         let workers = Arc::new(ThreadLocal::new());
 
-        let local = workers.clone();
-        on_each_worker(&thread_pool, move |index| {
-            local.get_or(|| RefCell::new(Worker::new(width, height, index as u8, level)));
+        on_each_worker(&thread_pool, |index| {
+            workers.get_or(|| RefCell::new(Worker::new(width, height, index as u8, level)));
         });
 
         let task_idx = 0;
@@ -512,28 +520,30 @@ impl MultiThreadedDispatcher {
                 bucketer.rows().len(),
             );
             let fines = ThreadLocal::new();
-            self.thread_pool.install(|| {
-                regions.update_par(|region| {
-                    let mut fine = fines
-                        .get_or(|| {
-                            RefCell::new((
-                                Fine::<S, F>::new(simd, bucketer.width()),
-                                DepthBuffer::new(bucketer.width()),
-                            ))
-                        })
-                        .borrow_mut();
-                    let (fine, depth) = &mut *fine;
+            without_work_stealing(|| {
+                self.thread_pool.install(|| {
+                    regions.update_par(|region| {
+                        let mut fine = fines
+                            .get_or(|| {
+                                RefCell::new((
+                                    Fine::<S, F>::new(simd, bucketer.width()),
+                                    DepthBuffer::new(bucketer.width()),
+                                ))
+                            })
+                            .borrow_mut();
+                        let (fine, depth) = &mut *fine;
 
-                    rasterize_region::<S, F>(
-                        fine,
-                        depth,
-                        region,
-                        &bucketer,
-                        &self.recorder.runs,
-                        resources,
-                        target_init,
-                        self.recorder.graph.root_is_blend_target,
-                    );
+                        rasterize_region::<S, F>(
+                            fine,
+                            depth,
+                            region,
+                            &bucketer,
+                            &self.recorder.runs,
+                            resources,
+                            target_init,
+                            self.recorder.graph.root_is_blend_target,
+                        );
+                    });
                 });
             });
         }
@@ -732,9 +742,12 @@ impl Dispatcher for MultiThreadedDispatcher {
             }
         });
 
-        let workers = self.workers.clone();
-        on_each_worker(&self.thread_pool, move |_| {
-            workers.get().unwrap().borrow_mut().reset(width, height);
+        on_each_worker(&self.thread_pool, |_| {
+            self.workers
+                .get()
+                .unwrap()
+                .borrow_mut()
+                .reset(width, height);
         });
     }
 
@@ -1087,6 +1100,26 @@ mod tests {
     use crate::kurbo::{Affine, Rect, Shape};
     use crate::peniko::{BlendMode, Fill};
     use vello_common::paint::{Paint, PremulColor};
+
+    #[test]
+    #[should_panic(expected = "worker panic")]
+    fn worker_panic_reaches_the_outer_rayon_job() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let outer = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        outer.install(|| {
+            super::on_each_worker(&pool, |index| {
+                if index == 0 {
+                    panic!("worker panic");
+                }
+            });
+        });
+    }
 
     #[test]
     fn shrink_releases_worker_storage_and_recycled_batches() {
