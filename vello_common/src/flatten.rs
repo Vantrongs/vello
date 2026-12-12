@@ -248,18 +248,6 @@ pub(crate) fn fill_path<S: Simd, const CLIP: bool>(
     replay
 }
 
-/// Pieces presented to the dash iterator, with hidden pieces marked for phase skipping.
-pub fn dash_pieces(
-    path: impl IntoIterator<Item = PathEl>,
-    style: &Stroke,
-    affine: Affine,
-    view: RectU16,
-) -> impl Iterator<Item = (PathEl, bool)> {
-    let scale = max_scale(affine);
-    let cull = Cull::in_path_space(affine, stroke_cull_rect(view, style, scale), scale);
-    SplitHuge::new(path, cull, true)
-}
-
 /// Flatten a stroked Bézier path into line segments.
 ///
 /// See the note about open subpaths and culling on [`fill`].
@@ -395,18 +383,14 @@ const HAIRLINE_MAX_WIDTH: f64 = 1.0;
 /// for the flattening tolerance. Dashing retains endpoint joins on skipped
 /// pieces, so its margin only has to cover caps.
 fn stroke_cull_rect(cull_bbox: RectU16, style: &Stroke, scale: f64) -> [f64; 4] {
-    let reach = stroke_reach(style, scale, style.dash_pattern.is_empty());
-    let [left, top, right, bottom] = fill_cull_rect(cull_bbox);
-    [left - reach, top - reach, right + reach, bottom + reach]
-}
-
-pub(crate) fn stroke_reach(style: &Stroke, scale: f64, include_joins: bool) -> f64 {
-    let miter = if include_joins && style.join == kurbo::Join::Miter {
+    let miter = if style.dash_pattern.is_empty() && style.join == kurbo::Join::Miter {
         style.miter_limit
     } else {
         0.0
     };
-    0.5 * style.width * scale * miter.max(SQRT_2) + 1.0
+    let reach = 0.5 * style.width * scale * miter.max(SQRT_2) + 1.0;
+    let [left, top, right, bottom] = fill_cull_rect(cull_bbox);
+    [left - reach, top - reach, right + reach, bottom + reach]
 }
 
 /// The largest factor by which `affine` stretches any direction (its largest singular
@@ -512,15 +496,10 @@ mod tests {
         path.line_to((20., 10.));
         path.line_to((1000., 10.));
         path.curve_to((2000., 20.), (3000., 50.), (1e7, 30.));
-        let style = Stroke::new(2.).with_dashes(0., [2., 2.]);
+        let cull = Cull::new(Affine::IDENTITY, [0., 0., 100., 100.]);
         let mut visible = false;
         let mut curves = 0;
-        for (el, hidden) in dash_pieces(
-            &path,
-            &style,
-            Affine::IDENTITY,
-            RectU16::new(0, 0, 100, 100),
-        ) {
+        for (el, hidden) in SplitHuge::new(path.iter(), cull, true) {
             if el == PathEl::LineTo((20., 10.).into()) {
                 assert!(!hidden);
                 visible = true;

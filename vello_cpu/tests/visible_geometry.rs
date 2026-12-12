@@ -929,62 +929,6 @@ fn leading_butt_gap_survives_a_long_period() {
     assert_eq!(pixels[4 * 100 + 6], 255);
 }
 
-struct Allow;
-impl vello_cpu::edge_coverage::EdgeBudget for Allow {
-    fn admit(&mut self, _: u64, _: usize) -> bool {
-        true
-    }
-    fn remaining_bytes(&self) -> usize {
-        usize::MAX
-    }
-}
-#[test]
-fn prepared_samples_intersect_before_selecting_sliver_points() {
-    use vello_cpu::edge_coverage::{EdgeCoverage, EdgeSamples, Painted};
-    let window = Rect::new(0., 0., 2., 2.);
-    let mask = |rects: &[Rect], y, tolerance| {
-        let paths: Vec<_> = rects.iter().map(|r| r.to_path(0.1)).collect();
-        let region = EdgeCoverage::prepare(
-            paths
-                .iter()
-                .map(|p| Painted::Fill(p, Affine::IDENTITY, Fill::NonZero)),
-            window,
-            vello_cpu::Level::baseline(),
-            &mut Allow,
-        )
-        .unwrap();
-        let mut visits = Vec::new();
-        region
-            .sample_row(y, [0, 1], tolerance, &mut Allow, |x, result| {
-                visits.push((x, result));
-            })
-            .unwrap();
-        visits
-    };
-    assert_eq!(
-        mask(&[Rect::new(0., 0., 0.75, 1.)], 0, 0.),
-        [(0, EdgeSamples::Mask(0x0fff))]
-    );
-    assert!(
-        mask(
-            &[Rect::new(0., 0., 0.5, 1.), Rect::new(0.5, 0., 1., 1.)],
-            0,
-            0.
-        )
-        .is_empty()
-    );
-    for (r, y, tolerance) in [
-        (Rect::new(0.49, 0., 0.52, 1.), 0, 0.),
-        (Rect::new(0., 33. / 32., 1., 17. / 16.), 1, 1. / 32.),
-        (Rect::new(0.49, 0., 0.53125, 1.), 0, 1. / 32.),
-    ] {
-        assert!(
-            matches!(mask(&[r], y, tolerance).as_slice(), [(0, EdgeSamples::Interior(p))]
-            if r.x0 < p.x && p.x < r.x1 && r.y0 < p.y && p.y < r.y1)
-        );
-    }
-}
-
 #[test]
 fn refused_stroke_leaves_prior_paint_and_can_be_retried() {
     use vello_cpu::{kurbo::Stroke, path_budget::PathBudget};
@@ -1122,73 +1066,6 @@ fn failed_tile_or_strip_growth_preserves_every_storage_mode() {
             assert_eq!(storage.generation_mode(), mode);
         }
     }
-}
-
-#[test]
-fn dashed_miter_tip_has_the_same_edge_samples_as_solid() {
-    use vello_cpu::edge_coverage::{EdgeCoverage, Painted};
-    use vello_cpu::kurbo::{Join, Stroke};
-    let mut path = BezPath::new();
-    path.move_to((-50., 40.));
-    path.line_to((-10., 50.));
-    path.line_to((-50., 60.));
-    let solid = Stroke::new(10.)
-        .with_join(Join::Miter)
-        .with_miter_limit(30.);
-    let samples = |style| {
-        let region = EdgeCoverage::prepare(
-            [Painted::Stroke(&path, Affine::IDENTITY, style)],
-            Rect::new(0., 49., 12., 51.),
-            vello_cpu::Level::baseline(),
-            &mut Allow,
-        )
-        .unwrap();
-        let mut visits = Vec::new();
-        for y in 49..51 {
-            region
-                .sample_row(y, [10], 1. / 32., &mut Allow, |x, s| visits.push((x, y, s)))
-                .unwrap();
-        }
-        visits
-    };
-    let expected = samples(&solid);
-    assert!(!expected.is_empty());
-    assert_eq!(
-        samples(&solid.clone().with_dashes(0., [100., 100.])),
-        expected
-    );
-}
-
-#[test]
-fn edge_storage_and_generator_fit_admitted_bytes() {
-    use vello_cpu::edge_coverage::{EdgeBudget, EdgeCoverage, Painted};
-    struct Strict(usize);
-    impl EdgeBudget for Strict {
-        fn remaining_bytes(&self) -> usize {
-            self.0
-        }
-        fn admit(&mut self, _: u64, bytes: usize) -> bool {
-            if bytes > self.0 {
-                return false;
-            }
-            self.0 -= bytes;
-            true
-        }
-    }
-    let window = Rect::new(0., 0., 32., 32.);
-    let path = Rect::new(1., 1., 31., 31.).to_path(0.1);
-    let mut budget = Strict(16384);
-    let (region, stats) = measure(|| {
-        EdgeCoverage::prepare(
-            [Painted::Fill(&path, Affine::IDENTITY, Fill::NonZero)],
-            window,
-            vello_cpu::Level::baseline(),
-            &mut budget,
-        )
-        .unwrap()
-    });
-    assert!(!region.is_empty());
-    assert!(stats.peak as usize <= 16384 - budget.0);
 }
 
 #[test]

@@ -108,10 +108,6 @@ pub struct PreparedPath<'g, 'c> {
 }
 
 impl PreparedPath<'_, '_> {
-    pub(crate) fn fill_rule(&self) -> Fill {
-        self.fill
-    }
-
     /// Device-space directed edges for shading or inspection.
     pub fn edges(&self) -> &[Line] {
         &self.generator.line_buf
